@@ -246,15 +246,18 @@ def project_full_sync(
     for entity in entities:
         entity["ayon_server_url"] = ayon_api.get_base_url()
 
+    # Re-parent existing assets whose type changed while the processor was
+    # offline before pushing, so a new asset taking the old path does not
+    # trigger a 409 sibling-name conflict on /push.
+    if assets:
+        move_folders_by_asset_type(project_name, assets)
+
     response = ayon_api.post(
         f"{parent.entrypoint}/push",
         project_name=project_name,
         entities=entities,
     )
     _raise_for_push_error(response)
-
-    # Re-parent assets whose type changed while the processor was offline
-    move_folders_by_asset_type(project_name, assets)
 
     logging.info(
         f"Full Sync for project {project_name}"
