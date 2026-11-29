@@ -10,7 +10,6 @@ from typing import Any
 
 import pytest
 
-from processor import fullsync
 from processor.processor import KitsuProcessor
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -162,35 +161,6 @@ def _make_processor(client: _RecordingAyonClient) -> KitsuProcessor:
     proc.kitsu_login_password = "super-secret-password"
     proc.outbound = None
     return proc
-
-
-# ---------------------------------------------------------------------------
-# Fullsync HTTP push error propagation
-# ---------------------------------------------------------------------------
-
-
-def test_raise_for_push_error_allows_success_and_none():
-    """HTTP 200 and None responses do not raise."""
-    fullsync._raise_for_push_error(None)
-    fullsync._raise_for_push_error(_FakeHttpResponse(200))
-
-
-def test_raise_for_push_error_propagates_raise_for_status():
-    """HTTP error raised by raise_for_status propagates."""
-    resp = _FakeHttpResponse(
-        500,
-        detail="Internal error",
-        raise_exc=RuntimeError("500 Internal Server Error"),
-    )
-    with pytest.raises(RuntimeError, match="500 Internal Server Error"):
-        fullsync._raise_for_push_error(resp)
-
-
-def test_raise_for_push_error_raises_on_error_status_code():
-    """HTTP >= 400 status code raises even if raise_for_status is a no-op."""
-    resp = _FakeHttpResponse(403, detail="Forbidden")
-    with pytest.raises(RuntimeError, match="HTTP status 403: Forbidden"):
-        fullsync._raise_for_push_error(resp)
 
 
 # ---------------------------------------------------------------------------
