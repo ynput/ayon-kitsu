@@ -94,3 +94,58 @@ def test_project_full_sync_raises_when_push_fails(monkeypatch):
         fullsync.project_full_sync(parent, "kitsu-proj-1", "AYON_Project")
 
     assert move_called == []
+
+
+def test_project_full_sync_moves_existing_assets_before_push(monkeypatch):
+    """Existing assets are re-parented before /push to prevent path 409s."""
+    call_order = []
+    sample_assets = [
+        {
+            "id": "asset-1",
+            "name": "Car",
+            "entity_type_id": "type-vehicle",
+            "asset_type_name": "Vehicle",
+        }
+    ]
+
+    monkeypatch.setattr(fullsync, "get_asset_types", lambda _pid: {})
+    monkeypatch.setattr(fullsync, "get_statuses", lambda: {})
+    monkeypatch.setattr(fullsync, "get_task_types", lambda _pid: {})
+    monkeypatch.setattr(fullsync, "get_persons_to_update", lambda _ep: [])
+    monkeypatch.setattr(
+        fullsync, "get_assets", lambda _pid, _at: list(sample_assets)
+    )
+    monkeypatch.setattr(fullsync, "get_tasks", lambda *_a, **_k: [])
+    monkeypatch.setattr(fullsync, "get_persons_by_id", lambda: {})
+    monkeypatch.setattr(
+        gazu.shot, "all_episodes_for_project", lambda _pid: []
+    )
+    monkeypatch.setattr(
+        gazu.shot, "all_sequences_for_project", lambda _pid: []
+    )
+    monkeypatch.setattr(gazu.shot, "all_shots_for_project", lambda _pid: [])
+    monkeypatch.setattr(gazu.edit, "all_edits_for_project", lambda _pid: [])
+    monkeypatch.setattr(
+        gazu.concept, "all_concepts_for_project", lambda _pid: []
+    )
+
+    def _fake_move(project_name, assets):
+        call_order.append(("move", project_name, len(assets)))
+
+    def _fake_post(endpoint, **_kwargs):
+        call_order.append(("post", endpoint))
+        return _FakeHttpResponse(200)
+
+    monkeypatch.setattr(fullsync, "move_folders_by_asset_type", _fake_move)
+    monkeypatch.setattr(
+        ayon_api, "get_base_url", lambda: "http://ayon.local"
+    )
+    monkeypatch.setattr(ayon_api, "post", _fake_post)
+
+    parent = SimpleNamespace(entrypoint="/addons/kitsu/1.2.9", settings={})
+    fullsync.project_full_sync(parent, "kitsu-proj-1", "AYON_Project")
+
+    assert call_order == [
+        ("move", "AYON_Project", 1),
+        ("post", "/addons/kitsu/1.2.9/push"),
+    ]
