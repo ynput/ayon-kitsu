@@ -1,0 +1,96 @@
+"""Offline unit tests for HTTP push error propagation in project_full_sync."""
+
+from types import SimpleNamespace
+
+import ayon_api
+import gazu
+import pytest
+
+from processor import fullsync
+
+
+class _FakeHttpResponse:
+    """Minimal HTTP response object resembling ayon_api RestApiResponse."""
+
+    def __init__(
+        self,
+        status_code: int = 200,
+        detail: str = "",
+        raise_exc: Exception | None = None,
+    ):
+        self.status_code = status_code
+        self.detail = detail
+        self.text = detail
+        self._raise_exc = raise_exc
+
+    def raise_for_status(self) -> None:
+        if self._raise_exc is not None:
+            raise self._raise_exc
+
+
+def test_raise_for_push_error_allows_success_and_none():
+    """HTTP 200 and None responses do not raise."""
+    fullsync._raise_for_push_error(None)
+    fullsync._raise_for_push_error(_FakeHttpResponse(200))
+
+
+def test_raise_for_push_error_propagates_raise_for_status():
+    """HTTP error raised by raise_for_status propagates."""
+    resp = _FakeHttpResponse(
+        500,
+        detail="Internal error",
+        raise_exc=RuntimeError("500 Internal Server Error"),
+    )
+    with pytest.raises(RuntimeError, match="500 Internal Server Error"):
+        fullsync._raise_for_push_error(resp)
+
+
+def test_raise_for_push_error_raises_on_error_status_code():
+    """HTTP >= 400 status code raises even if raise_for_status is a no-op."""
+    resp = _FakeHttpResponse(403, detail="Forbidden")
+    with pytest.raises(RuntimeError, match="HTTP status 403: Forbidden"):
+        fullsync._raise_for_push_error(resp)
+
+
+def test_project_full_sync_raises_when_push_fails(monkeypatch):
+    """project_full_sync fails loudly when AYON /push returns an HTTP error."""
+    monkeypatch.setattr(fullsync, "get_asset_types", lambda _pid: {})
+    monkeypatch.setattr(fullsync, "get_statuses", lambda: {})
+    monkeypatch.setattr(fullsync, "get_task_types", lambda _pid: {})
+    monkeypatch.setattr(fullsync, "get_persons_to_update", lambda _ep: [])
+    monkeypatch.setattr(fullsync, "get_assets", lambda _pid, _at: [])
+    monkeypatch.setattr(fullsync, "get_tasks", lambda *_a, **_k: [])
+    monkeypatch.setattr(fullsync, "get_persons_by_id", lambda: {})
+    monkeypatch.setattr(
+        gazu.shot, "all_episodes_for_project", lambda _pid: []
+    )
+    monkeypatch.setattr(
+        gazu.shot, "all_sequences_for_project", lambda _pid: []
+    )
+    monkeypatch.setattr(gazu.shot, "all_shots_for_project", lambda _pid: [])
+    monkeypatch.setattr(gazu.edit, "all_edits_for_project", lambda _pid: [])
+    monkeypatch.setattr(
+        gazu.concept, "all_concepts_for_project", lambda _pid: []
+    )
+    monkeypatch.setattr(
+        ayon_api,
+        "post",
+        lambda *_a, **_k: _FakeHttpResponse(
+            409,
+            detail="Conflict",
+            raise_exc=RuntimeError("409 Client Error: Conflict"),
+        ),
+    )
+
+    move_called = []
+    monkeypatch.setattr(
+        fullsync,
+        "move_folders_by_asset_type",
+        lambda *args: move_called.append(args),
+    )
+
+    parent = SimpleNamespace(entrypoint="/addons/kitsu/1.2.9", settings={})
+    with pytest.raises(RuntimeError, match="409 Client Error: Conflict"):
+        fullsync.project_full_sync(parent, "kitsu-proj-1", "AYON_Project")
+
+    assert move_called == []
