@@ -8,9 +8,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import ayon_api
+import gazu
 import pytest
 
-from processor.processor import KitsuProcessor
+from processor.processor import KitsuProcessor, KitsuSettingsError
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -922,3 +924,295 @@ def test_server_sync_status_endpoint_requires_manager(monkeypatch):
     res = _run_coro(addon.sync_status(manager))
     assert res == {"ok": True}
     assert called == [True]
+
+
+def test_sync_status_expires_abandoned_jobs_without_unlocking_active_ones(
+    monkeypatch,
+):
+    """Stale jobs expire; actively running jobs stay active."""
+    now = datetime.now(timezone.utc)
+    abandoned_ts = now - timedelta(hours=2)
+    running_ts = now - timedelta(minutes=5)
+    expired_req_ts = now - timedelta(days=4)
+
+    class FakePostgres:
+        @classmethod
+        async def fetch(cls, query, *_args):
+            if "FROM projects" in query:
+                return [
+                    {"name": "proj_abandoned", "kitsu_project_id": "kp-1"},
+                    {"name": "proj_running", "kitsu_project_id": "kp-2"},
+                    {"name": "proj_finished", "kitsu_project_id": "kp-3"},
+                ]
+            if (
+                "WHERE topic = 'kitsu.sync'" in query
+                and "depends_on = ANY" in query
+            ):
+                return [
+                    {
+                        "id": "ev-sync-abandoned",
+                        "topic": "kitsu.sync",
+                        "project_name": "proj_abandoned",
+                        "depends_on": "ev-req-abandoned",
+                        "status": "in_progress",
+                        "retries": 0,
+                        "description": "Syncing Kitsu to Ayon",
+                        "payload": {},
+                        "created_at": abandoned_ts,
+                        "updated_at": abandoned_ts,
+                    },
+                    {
+                        "id": "ev-sync-running",
+                        "topic": "kitsu.sync",
+                        "project_name": "proj_running",
+                        "depends_on": "ev-req-running",
+                        "status": "in_progress",
+                        "retries": 0,
+                        "description": "Syncing Kitsu to Ayon",
+                        "payload": {},
+                        "created_at": running_ts,
+                        "updated_at": running_ts,
+                    },
+                ]
+            if "WHERE topic = 'kitsu.sync'" in query:
+                return [
+                    {
+                        "id": "ev-sync-abandoned",
+                        "topic": "kitsu.sync",
+                        "project_name": "proj_abandoned",
+                        "depends_on": "ev-req-abandoned",
+                        "status": "in_progress",
+                        "retries": 0,
+                        "description": "Syncing Kitsu to Ayon",
+                        "payload": {},
+                        "created_at": abandoned_ts,
+                        "updated_at": abandoned_ts,
+                    },
+                    {
+                        "id": "ev-sync-running",
+                        "topic": "kitsu.sync",
+                        "project_name": "proj_running",
+                        "depends_on": "ev-req-running",
+                        "status": "in_progress",
+                        "retries": 0,
+                        "description": "Syncing Kitsu to Ayon",
+                        "payload": {},
+                        "created_at": running_ts,
+                        "updated_at": running_ts,
+                    },
+                    {
+                        "id": "ev-sync-finished",
+                        "topic": "kitsu.sync",
+                        "project_name": "proj_finished",
+                        "depends_on": None,
+                        "status": "finished",
+                        "retries": 0,
+                        "description": "Kitsu startup sync finished",
+                        "payload": {},
+                        "created_at": running_ts,
+                        "updated_at": now,
+                    },
+                ]
+            if "WHERE topic = 'kitsu.sync_request'" in query:
+                return [
+                    {
+                        "id": "ev-req-abandoned",
+                        "topic": "kitsu.sync_request",
+                        "project_name": "proj_abandoned",
+                        "status": "finished",
+                        "description": "Sync request from Kitsu",
+                        "payload": {},
+                        "created_at": expired_req_ts,
+                        "updated_at": expired_req_ts,
+                    },
+                    {
+                        "id": "ev-req-running",
+                        "topic": "kitsu.sync_request",
+                        "project_name": "proj_running",
+                        "status": "finished",
+                        "description": "Sync request from Kitsu",
+                        "payload": {},
+                        "created_at": expired_req_ts,
+                        "updated_at": expired_req_ts,
+                    },
+                ]
+            return []
+
+    async def _noop(*_a, **_k):
+        return None
+
+    _install_ayon_server_stubs(
+        monkeypatch,
+        FakePostgres,
+        {"dispatch_event": _noop, "update_event": _noop},
+    )
+    mod = _load_server_module(
+        monkeypatch,
+        "sync_status",
+        REPO_ROOT / "server" / "kitsu" / "sync_status.py",
+    )
+
+    class FakeAddon:
+        name = "kitsu"
+
+    result = _run_coro(mod.get_sync_status(FakeAddon()))
+
+    abandoned = result.projects["proj_abandoned"].full_sync
+    assert abandoned.status == "expired"
+    assert abandoned.retryable is False
+
+    running = result.projects["proj_running"].full_sync
+    assert running.status == "in_progress"
+
+    finished = result.projects["proj_finished"].full_sync
+    assert finished.status == "finished"
+    assert finished.created_at == running_ts.isoformat()
+
+
+def test_processor_init_validates_credentials_before_loading_pairings(
+    monkeypatch,
+):
+    """Missing Kitsu secrets emit log.error before get_pairing_list() runs."""
+    client = _RecordingAyonClient()
+    call_order = []
+
+    monkeypatch.setattr(ayon_api, "init_service", lambda: None)
+    monkeypatch.setattr(ayon_api, "get_service_addon_name", lambda: "kitsu")
+    monkeypatch.setattr(
+        ayon_api, "get_service_addon_version", lambda: "1.2.9"
+    )
+    monkeypatch.setattr(
+        ayon_api,
+        "get_service_addon_settings",
+        lambda: {
+            "server": "https://kitsu.example",
+            "login_email": "kitsu_email_secret",
+            "login_password": "",
+        },
+    )
+    monkeypatch.setattr(ayon_api, "dispatch_event", client.dispatch_event)
+    monkeypatch.setattr(ayon_api, "update_event", client.update_event)
+
+    def _fail_if_called_early(self):
+        call_order.append("get_pairing_list")
+        raise AssertionError("get_pairing_list should not run before auth")
+
+    monkeypatch.setattr(
+        KitsuProcessor, "get_pairing_list", _fail_if_called_early
+    )
+
+    with pytest.raises(KitsuSettingsError, match="Password secret"):
+        KitsuProcessor()
+
+    assert call_order == []
+    log_errors = [
+        ev for ev in client.events.values() if ev["topic"] == "log.error"
+    ]
+    assert len(log_errors) == 1
+    assert "Password secret" in log_errors[0]["payload"]["message"]
+
+
+def test_processor_init_reports_pairing_load_failure_after_login(monkeypatch):
+    """Failures from get_pairing_list() after login emit log.error."""
+    client = _RecordingAyonClient()
+
+    monkeypatch.setattr(ayon_api, "init_service", lambda: None)
+    monkeypatch.setattr(ayon_api, "get_service_addon_name", lambda: "kitsu")
+    monkeypatch.setattr(
+        ayon_api, "get_service_addon_version", lambda: "1.2.9"
+    )
+    monkeypatch.setattr(
+        ayon_api,
+        "get_service_addon_settings",
+        lambda: {
+            "server": "https://kitsu.example",
+            "login_email": "email_sec",
+            "login_password": "pwd_sec",
+        },
+    )
+    monkeypatch.setattr(
+        ayon_api,
+        "get_secret",
+        lambda name: {
+            "value": "bot@example.com" if name == "email_sec" else "pw"
+        },
+    )
+    monkeypatch.setattr(ayon_api, "dispatch_event", client.dispatch_event)
+    monkeypatch.setattr(ayon_api, "update_event", client.update_event)
+    monkeypatch.setattr(gazu, "set_host", lambda _url: None)
+    monkeypatch.setattr(gazu.client, "host_is_valid", lambda: True)
+    monkeypatch.setattr(gazu, "log_in", lambda _e, _p: {})
+
+    def _boom_pairing(self):
+        raise AssertionError("/addons/kitsu/1.2.9/pairing failed. 500")
+
+    monkeypatch.setattr(KitsuProcessor, "get_pairing_list", _boom_pairing)
+
+    with pytest.raises(AssertionError, match="/pairing failed"):
+        KitsuProcessor()
+
+    log_errors = [
+        ev for ev in client.events.values() if ev["topic"] == "log.error"
+    ]
+    assert len(log_errors) == 1
+    assert (
+        "Failed to load Kitsu pairing list"
+        in log_errors[0]["payload"]["message"]
+    )
+
+
+def test_casting_fetch_failure_recorded_as_inbound_error(monkeypatch):
+    """Casting fetch failures propagate to _run_inbound_handler."""
+    from processor import update_from_kitsu
+
+    client = _RecordingAyonClient()
+    proc = _make_processor(client)
+    proc.settings = {"sync_settings": {"sync_casting": {"enabled": True}}}
+
+    monkeypatch.setattr(
+        gazu.entity,
+        "get_entity",
+        lambda _tid: {"id": "sh-1", "type": "Shot"},
+    )
+
+    def _boom_casting(_ent):
+        raise RuntimeError("Zou 502 Bad Gateway")
+
+    monkeypatch.setattr(gazu.casting, "get_shot_casting", _boom_casting)
+
+    result = proc._run_inbound_handler(
+        "shot:casting-update",
+        update_from_kitsu.create_or_update_casting,
+        {"project_id": "kitsu-p1", "shot_id": "sh-1"},
+    )
+    assert result is None
+    inbound_events = [
+        ev
+        for ev in client.events.values()
+        if ev["topic"] == "kitsu.inbound_sync"
+    ]
+    assert len(inbound_events) == 1
+    assert inbound_events[0]["status"] == "failed"
+    assert inbound_events[0]["project"] == "proj1"
+    assert "Zou 502 Bad Gateway" in inbound_events[0]["payload"]["error"]
+
+    # Intentional skip (unsupported entity type) does not record an error
+    monkeypatch.setattr(
+        gazu.entity,
+        "get_entity",
+        lambda _tid: {"id": "ep-1", "type": "Episode"},
+    )
+    assert (
+        proc._run_inbound_handler(
+            "shot:casting-update",
+            update_from_kitsu.create_or_update_casting,
+            {"project_id": "kitsu-p1", "shot_id": "ep-1"},
+        )
+        is None
+    )
+    inbound_events = [
+        ev
+        for ev in client.events.values()
+        if ev["topic"] == "kitsu.inbound_sync"
+    ]
+    assert len(inbound_events) == 1
