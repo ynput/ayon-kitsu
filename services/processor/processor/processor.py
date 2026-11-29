@@ -83,11 +83,6 @@ class KitsuProcessor:
         self.entrypoint = f"/addons/{self.addon_name}/{self.addon_version}"
 
         #
-        # Get list of projects that have been paired
-        #
-        self.pairing_list = self.get_pairing_list()
-
-        #
         # Get Kitsu server credentials from settings
         #
 
@@ -137,10 +132,23 @@ class KitsuProcessor:
         try:
             gazu.log_in(self.kitsu_login_email, self.kitsu_login_password)
             logging.info(f"Gazu logged in as {self.kitsu_login_email}")
-        except gazu.exception.AuthFailedException as e:
+        except Exception as e:
             err_msg = f"Kitsu login failed: {e}"
             self._dispatch_service_error(err_msg)
             raise KitsuServerError(err_msg) from e
+
+        #
+        # Get list of projects that have been paired (after Kitsu credentials
+        # are validated so credential/login errors are reported first)
+        #
+        try:
+            self.pairing_list = self.get_pairing_list()
+        except Exception as e:
+            err_msg = f"Failed to load Kitsu pairing list: {e}"
+            self._dispatch_service_error(
+                err_msg, traceback_text=traceback.format_exc()
+            )
+            raise
 
         # Zou access tokens expire after 7 days: re-login on 401 and let
         # gazu replay the failed request.

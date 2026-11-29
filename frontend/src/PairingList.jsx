@@ -484,7 +484,17 @@ const PairingList = () => {
   }, [])
 
   const renderToolbarNotice = () => {
+    const serviceErr = syncStatusData.lastServiceError
+
     if (loadError) {
+      const serviceDetail =
+        serviceErr?.error || serviceErr?.description || null
+      const modalMessage = serviceDetail
+        ? `Processor error:\n${serviceDetail}\n\nPairing request error:\n${loadError}`
+        : loadError
+      const label = serviceDetail
+        ? 'Failed to load Kitsu projects · Processor error'
+        : 'Failed to load Kitsu projects'
       return (
         <StatusButton
           type="button"
@@ -492,18 +502,19 @@ const PairingList = () => {
           title="View error details"
           onClick={() =>
             setErrorModal({
-              title: 'Failed to load Kitsu projects',
-              message: loadError,
+              title: serviceDetail
+                ? 'Failed to load Kitsu projects — processor diagnostic'
+                : 'Failed to load Kitsu projects',
+              message: modalMessage,
+              updatedAt: serviceErr?.updatedAt,
             })
           }
         >
           <Icon icon="error" />
-          <NoticeText>Failed to load Kitsu projects</NoticeText>
+          <NoticeText>{label}</NoticeText>
         </StatusButton>
       )
     }
-
-    const serviceErr = syncStatusData.lastServiceError
 
     if (syncStatusData.processorRunning === false) {
       if (serviceErr) {
@@ -605,11 +616,16 @@ const PairingList = () => {
 
     const fullSync = projectStatus?.fullSync
     const inboundErr = projectStatus?.lastInboundError
+    // Compare live errors against when the full sync started (createdAt) so an
+    // overlapping full sync that read older Kitsu data never hides a live error
+    // that occurred while it was running.
+    const fullSyncStartMs =
+      parseTimeMs(fullSync?.createdAt) || parseTimeMs(fullSync?.updatedAt)
     const showInboundErr = Boolean(
       inboundErr &&
         (!fullSync ||
           fullSync.status !== 'finished' ||
-          parseTimeMs(inboundErr.updatedAt) > parseTimeMs(fullSync.updatedAt))
+          parseTimeMs(inboundErr.updatedAt) >= fullSyncStartMs)
     )
 
     if (!fullSync && !showInboundErr) {

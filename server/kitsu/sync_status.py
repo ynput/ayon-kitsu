@@ -14,10 +14,14 @@ if TYPE_CHECKING:
 SYNC_MAX_RETRIES = 3
 #: Matches AYON's default 3-day ``ignore_older_than`` enrollment window.
 SYNC_REQUEST_EXPIRY = timedelta(days=3)
+#: Maximum time an enrolled ``pending`` or ``in_progress`` sync job can sit
+#: without updates before being treated as abandoned/stale so users can retry.
+SYNC_JOB_STALE_AFTER = timedelta(hours=1)
 #: Maximum age of an ASH service heartbeat before considering it stale.
 PROCESSOR_HEARTBEAT_TTL = timedelta(minutes=5)
 
 _ACTIVE_CHILD_STATUSES = frozenset({"pending", "restarted", "in_progress"})
+_STALE_CHECK_STATUSES = frozenset({"pending", "in_progress"})
 
 
 class SyncEventInfoModel(OPModel):
@@ -28,6 +32,7 @@ class SyncEventInfoModel(OPModel):
     status: str = Field(..., title="Event status")
     description: str | None = Field(None, title="Event description")
     error: str | None = Field(None, title="Error message")
+    created_at: str | None = Field(None, title="Creation timestamp")
     updated_at: str | None = Field(None, title="Last updated timestamp")
     retries: int | None = Field(None, title="Retry attempt count")
     retryable: bool = Field(
@@ -195,6 +200,29 @@ def _is_request_expired(row: Any, now_utc: datetime) -> bool:
     return (now_utc - updated) > SYNC_REQUEST_EXPIRY
 
 
+def _is_job_stale(row: Any, now_utc: datetime | None) -> bool:
+    """Return True if an enrolled sync job has gone stale without finishing.
+
+    When a processor crashes or is replaced by a worker with a different
+    sender after enrolling a job, AYON does not reclaim the old ``pending``
+    or ``in_progress`` event. Treating jobs idle past ``SYNC_JOB_STALE_AFTER``
+    as expired unlocks ``Sync now`` without unlocking actively running syncs.
+
+    Args:
+        row: ``kitsu.sync`` row from ``events``.
+        now_utc: Current UTC timestamp, or None to skip staleness checks.
+
+    Returns:
+        True when ``updated_at`` is older than ``SYNC_JOB_STALE_AFTER``.
+    """
+    if now_utc is None:
+        return False
+    updated = _to_utc_datetime(_row_get(row, "updated_at"))
+    if updated is None:
+        return False
+    return (now_utc - updated) > SYNC_JOB_STALE_AFTER
+
+
 def _row_to_event_info(
     row: Any,
     *,
@@ -202,6 +230,7 @@ def _row_to_event_info(
     description_override: str | None = None,
     check_retryable: bool = False,
     source_expired: bool = False,
+    now_utc: datetime | None = None,
 ) -> SyncEventInfoModel:
     """Convert an ``events`` table row into ``SyncEventInfoModel``.
 
@@ -214,6 +243,7 @@ def _row_to_event_info(
             and ``depends_on`` for ``kitsu.sync`` jobs.
         source_expired: True when the parent ``kitsu.sync_request`` has aged
             out of AYON's enrollment window and will not be re-enrolled.
+        now_utc: Current UTC timestamp for abandoned-job staleness checks.
 
     Returns:
         Serialized ``SyncEventInfoModel`` instance.
@@ -234,6 +264,16 @@ def _row_to_event_info(
             "Sync request expired before processor enrolled it; "
             "click Sync now to retry."
         )
+    elif (
+        status_override is None
+        and status in _STALE_CHECK_STATUSES
+        and _is_job_stale(row, now_utc)
+    ):
+        status = "expired"
+        description = (
+            "Sync job stopped responding before completing; "
+            "click Sync now to retry."
+        )
 
     retryable = bool(
         check_retryable
@@ -249,26 +289,32 @@ def _row_to_event_info(
         status=status,
         description=description,
         error=_extract_error(row["payload"]),
+        created_at=_format_timestamp(_row_get(row, "created_at")),
         updated_at=_format_timestamp(row["updated_at"]),
         retries=retries,
         retryable=retryable,
     )
 
 
-def _is_manual_child_active(row: Any, source_expired: bool) -> bool:
+def _is_manual_child_active(
+    row: Any, source_expired: bool, now_utc: datetime | None = None
+) -> bool:
     """Return True if a manual ``kitsu.sync`` child job is still active.
 
     Args:
         row: ``kitsu.sync`` row linked to a ``kitsu.sync_request``.
         source_expired: Whether the parent ``kitsu.sync_request`` expired.
+        now_utc: Current UTC timestamp for abandoned-job staleness checks.
 
     Returns:
-        True if the job is pending, in progress, or still eligible for
+        True if the job is actively pending/in progress, or still eligible for
         enrollment/retry.
     """
+    status = str(row["status"])
+    if status in _STALE_CHECK_STATUSES:
+        return not _is_job_stale(row, now_utc)
     if source_expired:
         return False
-    status = str(row["status"])
     if status in _ACTIVE_CHILD_STATUSES:
         return True
     raw_retries = _row_get(row, "retries")
@@ -329,7 +375,9 @@ def _resolve_project_full_sync(
         if sync_row is not None and (
             req_ts is None or (sync_ts is not None and sync_ts > req_ts)
         ):
-            return _row_to_event_info(sync_row, check_retryable=True)
+            return _row_to_event_info(
+                sync_row, check_retryable=True, now_utc=now_utc
+            )
         return _row_to_event_info(
             req_row,
             status_override="expired",
@@ -342,12 +390,13 @@ def _resolve_project_full_sync(
     # 2. Enrolled manual job still active (queued, restarted, in progress, or
     #    retrying): keep it visible over any independent startup sync.
     if manual_sync_row is not None and _is_manual_child_active(
-        manual_sync_row, req_expired
+        manual_sync_row, req_expired, now_utc
     ):
         return _row_to_event_info(
             manual_sync_row,
             check_retryable=True,
             source_expired=req_expired,
+            now_utc=now_utc,
         )
 
     # 3. Otherwise show the latest kitsu.sync row (manual or startup),
@@ -364,6 +413,7 @@ def _resolve_project_full_sync(
         chosen,
         check_retryable=True,
         source_expired=chosen_source_expired,
+        now_utc=now_utc,
     )
 
 
@@ -405,7 +455,7 @@ async def get_sync_status(addon: "KitsuAddon") -> SyncStatusResponseModel:
             """
             SELECT DISTINCT ON (project_name)
                 id, topic, project_name, depends_on, status, retries,
-                description, payload, updated_at
+                description, payload, created_at, updated_at
             FROM events
             WHERE topic = 'kitsu.sync'
               AND project_name = ANY($1)
@@ -420,7 +470,7 @@ async def get_sync_status(addon: "KitsuAddon") -> SyncStatusResponseModel:
             """
             SELECT DISTINCT ON (project_name)
                 id, topic, project_name, status,
-                description, payload, updated_at
+                description, payload, created_at, updated_at
             FROM events
             WHERE topic = 'kitsu.sync_request'
               AND project_name = ANY($1)
@@ -439,7 +489,7 @@ async def get_sync_status(addon: "KitsuAddon") -> SyncStatusResponseModel:
                 """
                 SELECT DISTINCT ON (depends_on)
                     id, topic, project_name, depends_on, status, retries,
-                    description, payload, updated_at
+                    description, payload, created_at, updated_at
                 FROM events
                 WHERE topic = 'kitsu.sync'
                   AND depends_on = ANY($1)
@@ -468,7 +518,7 @@ async def get_sync_status(addon: "KitsuAddon") -> SyncStatusResponseModel:
             """
             SELECT DISTINCT ON (project_name)
                 id, topic, project_name, status,
-                description, payload, updated_at
+                description, payload, created_at, updated_at
             FROM events
             WHERE topic = 'kitsu.inbound_sync'
               AND status = 'failed'
@@ -507,7 +557,8 @@ async def get_sync_status(addon: "KitsuAddon") -> SyncStatusResponseModel:
     try:
         err_rows = await Postgres.fetch(
             """
-            SELECT id, topic, status, description, payload, updated_at
+            SELECT id, topic, status, description, payload,
+                   created_at, updated_at
             FROM events
             WHERE topic = 'log.error'
               AND (
