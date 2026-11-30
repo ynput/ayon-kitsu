@@ -1,6 +1,6 @@
 name = "kitsu"
 title = "Kitsu"
-version = "1.2.9-dev"
+version = "1.2.9"
 client_dir = "ayon_kitsu"
 
 services = {
