@@ -119,6 +119,17 @@ class SyncCasting(BaseSettingsModel):
 class SyncSettings(BaseSettingsModel):
     """Enabling 'Delete projects' will remove projects on Ayon when they get deleted on Kitsu"""
 
+    reparent_existing_assets: bool = SettingsField(
+        True,
+        title="Reparent existing assets",
+        description=(
+            "Allow Kitsu to move existing AYON assets into Kitsu asset type "
+            "folders. Disable to preserve manually organized AYON folders. "
+            "Restart the processor after changing this studio setting."
+        ),
+        scope=["studio"],
+    )
+
     delete_projects: bool = SettingsField(title="Delete projects")
     sync_users: SyncUsers = SettingsField(
         default_factory=SyncUsers,
@@ -136,6 +147,7 @@ class SyncSettings(BaseSettingsModel):
 
 SYNC_DEFAULT_VALUES = {
     "delete_projects": False,
+    "reparent_existing_assets": True,
     "sync_users": {
         "enabled": False,
         "default_password": "default_password",
