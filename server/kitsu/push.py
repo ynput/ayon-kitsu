@@ -886,7 +886,9 @@ async def push_entities(
                         settings,
                     )
                 else:
-                    logging.warning("SyncCasting received without project context")
+                    logging.warning(
+                        "SyncCasting received without project context"
+                    )
             elif entity_dict["type"] != "Task":
                 await sync_folder(
                     addon,
