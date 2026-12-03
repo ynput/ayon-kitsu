@@ -217,6 +217,7 @@ def create_or_update_task(
         )
         entity = gazu.task.get_task(data["task_id"])
         project_id = entity["project_id"]
+        data["project_id"] = project_id
 
     project_name = parent.get_paired_ayon_project(project_id)
     if not project_name:
@@ -397,8 +398,7 @@ def create_or_update_casting(
         None. The function logs warnings and returns early if:
         - Casting sync is disabled in settings
         - Project is not paired with an AYON project
-        - Target entity cannot be determined
-        - Casting data cannot be fetched from Kitsu
+        - Target entity cannot be determined or has an unsupported entity type
     """
     logging.info(f"create_or_update_casting received event: {data}")
     sync_casting_settings = (
@@ -426,26 +426,19 @@ def create_or_update_casting(
         logging.warning(f"Casting event missing target identifier: {data}")
         return
 
-    try:
-        entity = gazu.entity.get_entity(target_id)
-        target_type = entity["type"]
-        logging.info(
-            f"Processing casting update for {target_type} {target_id}"
-        )
-        if target_type == "Shot":
-            casting = gazu.casting.get_shot_casting(entity)
-        elif target_type == "Asset":
-            casting = gazu.casting.get_asset_casting(entity)
-        else:
-            logging.warning(
-                f"Unable to fetch casting for {target_type.lower()} "
-                f"{target_id}: unsupported entity type {entity['type']}"
-            )
-            return
-    except Exception as e:
+    entity = gazu.entity.get_entity(target_id)
+    target_type = entity["type"]
+    logging.info(
+        f"Processing casting update for {target_type} {target_id}"
+    )
+    if target_type == "Shot":
+        casting = gazu.casting.get_shot_casting(entity)
+    elif target_type == "Asset":
+        casting = gazu.casting.get_asset_casting(entity)
+    else:
         logging.warning(
             f"Unable to fetch casting for {target_type.lower()} "
-            f"{target_id}: {e}"
+            f"{target_id}: unsupported entity type {entity['type']}"
         )
         return
 
