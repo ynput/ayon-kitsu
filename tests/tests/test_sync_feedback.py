@@ -224,7 +224,44 @@ def test_poll_sync_request_success_clears_payload(monkeypatch):
     assert len(sync_jobs) == 1
     assert sync_jobs[0]["status"] == "finished"
     assert sync_jobs[0]["description"] == "Kitsu sync finished"
-    assert sync_jobs[0]["payload"] == {}
+    assert "error" not in sync_jobs[0]["payload"]
+    assert "message" not in sync_jobs[0]["payload"]
+    assert isinstance(sync_jobs[0]["payload"].get("started_at"), str)
+
+
+def test_sync_job_heartbeat_refreshes_and_stops_before_completion(
+    monkeypatch,
+):
+    """Long-running syncs emit in_progress heartbeats that stop on exit."""
+    import time as _time
+
+    updates = []
+
+    class _HeartbeatClient(_RecordingAyonClient):
+        def update_event(self, event_id, **kwargs):
+            updates.append(
+                (event_id, kwargs.get("status"), kwargs.get("payload"))
+            )
+            return super().update_event(event_id, **kwargs)
+
+    client = _HeartbeatClient()
+    proc = _make_processor(client)
+    client.add_sync_request("proj1", "kitsu-p1")
+    monkeypatch.setattr(
+        "processor.processor.SYNC_HEARTBEAT_INTERVAL", 0.02
+    )
+
+    def _slow_sync(*_a, **_k):
+        _time.sleep(0.08)
+
+    monkeypatch.setattr("processor.processor.project_full_sync", _slow_sync)
+
+    assert proc._poll_sync_request_once() is True
+    in_progress_updates = [u for u in updates if u[1] == "in_progress"]
+    assert len(in_progress_updates) >= 2
+    assert updates[-1][1] == "finished"
+    started_at = updates[-1][2]["started_at"]
+    assert all(u[2]["started_at"] == started_at for u in in_progress_updates)
 
 
 # ---------------------------------------------------------------------------
@@ -1067,6 +1104,23 @@ def test_sync_status_expires_abandoned_jobs_without_unlocking_active_ones(
     finished = result.projects["proj_finished"].full_sync
     assert finished.status == "finished"
     assert finished.created_at == running_ts.isoformat()
+    assert finished.started_at == running_ts.isoformat()
+
+    # Reused manual sync row with payload.started_at prefers attempt start time
+    rerun_start = (now - timedelta(minutes=1)).isoformat()
+    rerun_info = mod._row_to_event_info(
+        {
+            "id": "ev-sync-rerun",
+            "topic": "kitsu.sync",
+            "status": "finished",
+            "description": "Kitsu sync finished",
+            "payload": {"started_at": rerun_start},
+            "created_at": expired_req_ts,
+            "updated_at": now,
+        }
+    )
+    assert rerun_info.created_at == expired_req_ts.isoformat()
+    assert rerun_info.started_at == rerun_start
 
 
 def test_processor_init_validates_credentials_before_loading_pairings(

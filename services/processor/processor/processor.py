@@ -1,9 +1,11 @@
+import contextlib
 import os
 import socket
 import sys
 import threading
 import time
 import traceback
+from datetime import datetime, timezone
 from typing import Any
 
 import ayon_api
@@ -46,6 +48,9 @@ EVENT_WATCHDOG_INTERVAL = 30
 EVENT_WATCHDOG_MAX_DISCONNECTED = 120
 # Delay between reconnect attempts of the Kitsu event client.
 EVENT_RECONNECT_DELAY = 10
+# Interval (seconds) between in-progress heartbeats on running kitsu.sync jobs
+# so healthy long-running full syncs are never mistaken for abandoned jobs.
+SYNC_HEARTBEAT_INTERVAL = 300
 
 
 class KitsuServerError(Exception):
@@ -550,6 +555,71 @@ class KitsuProcessor:
         """pair a kitsu project with an ayon one"""
         self.pairing_list[kitsu_project_id] = ayon_project_name
 
+    @contextlib.contextmanager
+    def _sync_job_heartbeat(
+        self,
+        client: Any,
+        event_id: str | None,
+        project_name: str,
+        started_at: str,
+        description: str,
+        interval: float | None = None,
+    ):
+        """Periodically refresh a running ``kitsu.sync`` event's timestamp.
+
+        Keeps long-running full syncs from looking abandoned while preserving
+        the current attempt's ``started_at`` timestamp in the payload. The
+        background thread is stopped and joined before the context exits so it
+        cannot race with the final ``finished`` or ``failed`` update.
+
+        Args:
+            client: AYON API client with ``update_event``.
+            event_id: Active ``kitsu.sync`` event ID, or None.
+            project_name: AYON project name being synced.
+            started_at: ISO-8601 UTC start time of this sync attempt.
+            description: In-progress description text.
+            interval: Optional override for heartbeat interval in seconds.
+        """
+        hb_interval = (
+            SYNC_HEARTBEAT_INTERVAL if interval is None else float(interval)
+        )
+        if (
+            not event_id
+            or not hasattr(client, "update_event")
+            or hb_interval <= 0
+        ):
+            yield
+            return
+
+        stop_event = threading.Event()
+
+        def _beat() -> None:
+            while not stop_event.wait(hb_interval):
+                if stop_event.is_set():
+                    break
+                try:
+                    client.update_event(
+                        event_id,
+                        sender=SENDER,
+                        status="in_progress",
+                        project_name=project_name,
+                        description=description,
+                        payload={"started_at": started_at},
+                    )
+                except Exception:
+                    log_traceback(
+                        f"Unable to send heartbeat for kitsu.sync "
+                        f"event {event_id}"
+                    )
+
+        thread = threading.Thread(target=_beat, daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            stop_event.set()
+            thread.join(timeout=2.0)
+
     def _poll_sync_request_once(self) -> bool:
         """Poll and process at most one ``kitsu.sync_request`` job.
 
@@ -570,20 +640,30 @@ class KitsuProcessor:
         src_job = client.get_event(job["dependsOn"])
         kitsu_project_id = src_job["summary"]["kitsuProjectId"]
         ayon_project_name = src_job["project"]
+        started_at = datetime.now(timezone.utc).isoformat()
+        in_progress_desc = "Syncing Kitsu project..."
 
         client.update_event(
             job["id"],
             sender=SENDER,
             status="in_progress",
             project_name=ayon_project_name,
-            description="Syncing Kitsu project...",
+            description=in_progress_desc,
+            payload={"started_at": started_at},
         )
 
         try:
-            project_full_sync(self, kitsu_project_id, ayon_project_name)
-            self.set_paired_ayon_project(
-                kitsu_project_id, ayon_project_name
-            )
+            with self._sync_job_heartbeat(
+                client,
+                job["id"],
+                ayon_project_name,
+                started_at,
+                in_progress_desc,
+            ):
+                project_full_sync(self, kitsu_project_id, ayon_project_name)
+                self.set_paired_ayon_project(
+                    kitsu_project_id, ayon_project_name
+                )
         except Exception as exc:
             log_traceback(
                 f"Unable to sync kitsu project {ayon_project_name}"
@@ -606,6 +686,7 @@ class KitsuProcessor:
                 payload={
                     "error": error_text,
                     "message": tb_text,
+                    "started_at": started_at,
                 },
             )
         else:
@@ -615,7 +696,7 @@ class KitsuProcessor:
                 status="finished",
                 project_name=ayon_project_name,
                 description="Kitsu sync finished",
-                payload={},
+                payload={"started_at": started_at},
             )
         return True
 
@@ -633,13 +714,16 @@ class KitsuProcessor:
         """
         client = getattr(self, "ayon_api", ayon_api)
         event_id = None
+        started_at = datetime.now(timezone.utc).isoformat()
+        in_progress_desc = "Startup syncing Kitsu project..."
         if hasattr(client, "dispatch_event"):
             try:
                 res = client.dispatch_event(
                     "kitsu.sync",
                     sender=SENDER,
                     project_name=project_name,
-                    description="Startup syncing Kitsu project...",
+                    description=in_progress_desc,
+                    payload={"started_at": started_at},
                     finished=False,
                     store=True,
                 )
@@ -650,7 +734,8 @@ class KitsuProcessor:
                         sender=SENDER,
                         status="in_progress",
                         project_name=project_name,
-                        description="Startup syncing Kitsu project...",
+                        description=in_progress_desc,
+                        payload={"started_at": started_at},
                     )
             except Exception:
                 log_traceback(
@@ -659,7 +744,14 @@ class KitsuProcessor:
                 )
 
         try:
-            project_full_sync(self, project_id, project_name)
+            with self._sync_job_heartbeat(
+                client,
+                event_id,
+                project_name,
+                started_at,
+                in_progress_desc,
+            ):
+                project_full_sync(self, project_id, project_name)
         except Exception as exc:
             tb_text = traceback.format_exc()
             log_traceback(f"Unable to sync kitsu project {project_name}")
@@ -683,6 +775,7 @@ class KitsuProcessor:
                         payload={
                             "error": error_text,
                             "message": safe_tb,
+                            "started_at": started_at,
                         },
                     )
                 except Exception:
@@ -705,7 +798,7 @@ class KitsuProcessor:
                     status="finished",
                     project_name=project_name,
                     description="Kitsu startup sync finished",
-                    payload={},
+                    payload={"started_at": started_at},
                 )
             except Exception:
                 log_traceback(

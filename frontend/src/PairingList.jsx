@@ -20,6 +20,7 @@ const ACTIVE_SYNC_STATUSES = new Set(['pending', 'restarted', 'in_progress'])
 const ACTIVE_POLL_MS = 2000
 const IDLE_POLL_MS = 15000
 const NOTICE_TTL_MS = 8000
+const SYNC_STATUS_TIMEOUT_MS = 15000
 
 const isSyncActive = (fullSync) => {
   if (!fullSync) return false
@@ -245,6 +246,7 @@ const PairingList = () => {
   const [pairings, setPairings] = useState([])
   const [loadingPairings, setLoadingPairings] = useState(true)
   const [loadError, setLoadError] = useState(null)
+  const [statusError, setStatusError] = useState(null)
   const [notice, setNotice] = useState(null)
   const [errorModal, setErrorModal] = useState(null)
   const [syncStatusData, setSyncStatusData] = useState({
@@ -277,11 +279,14 @@ const PairingList = () => {
     const reqId = ++syncStatusReqIdRef.current
     inFlightPollRef.current = true
     return axios
-      .get(`${addonData.baseUrl}/sync-status`)
+      .get(`${addonData.baseUrl}/sync-status`, {
+        timeout: SYNC_STATUS_TIMEOUT_MS,
+      })
       .then((response) => {
         if (reqId !== syncStatusReqIdRef.current) {
           return
         }
+        setStatusError(null)
         const data = response.data || {}
         const incomingProjects = data.projects || {}
 
@@ -333,6 +338,11 @@ const PairingList = () => {
       })
       .catch((err) => {
         console.error('Failed to load Kitsu sync status:', err)
+        if (reqId === syncStatusReqIdRef.current) {
+          setStatusError(
+            extractErrorMessage(err, 'Unable to refresh Kitsu sync status')
+          )
+        }
       })
       .finally(() => {
         if (reqId === syncStatusReqIdRef.current) {
@@ -516,6 +526,25 @@ const PairingList = () => {
       )
     }
 
+    if (statusError) {
+      return (
+        <StatusButton
+          type="button"
+          $tone="warning"
+          title="View sync status error"
+          onClick={() =>
+            setErrorModal({
+              title: 'Sync status unavailable',
+              message: statusError,
+            })
+          }
+        >
+          <Icon icon="warning" />
+          <NoticeText>Sync status unavailable</NoticeText>
+        </StatusButton>
+      )
+    }
+
     if (syncStatusData.processorRunning === false) {
       if (serviceErr) {
         const errDetail =
@@ -616,11 +645,13 @@ const PairingList = () => {
 
     const fullSync = projectStatus?.fullSync
     const inboundErr = projectStatus?.lastInboundError
-    // Compare live errors against when the full sync started (createdAt) so an
-    // overlapping full sync that read older Kitsu data never hides a live error
-    // that occurred while it was running.
+    // Compare live errors against when the current full-sync attempt started
+    // (startedAt) so reruns that reuse an event row still clear prior live
+    // errors while overlapping full syncs never hide errors from during the run.
     const fullSyncStartMs =
-      parseTimeMs(fullSync?.createdAt) || parseTimeMs(fullSync?.updatedAt)
+      parseTimeMs(fullSync?.startedAt) ||
+      parseTimeMs(fullSync?.createdAt) ||
+      parseTimeMs(fullSync?.updatedAt)
     const showInboundErr = Boolean(
       inboundErr &&
         (!fullSync ||
@@ -634,48 +665,66 @@ const PairingList = () => {
 
     let fullSyncEl = null
     if (fullSync) {
-      const effectiveKey =
-        fullSync.status === 'failed' && fullSync.retryable
-          ? 'retrying'
-          : fullSync.status
-      const meta = STATUS_META[effectiveKey]
-      if (meta) {
-        if (effectiveKey === 'failed') {
-          const errMsg =
-            fullSync.error || fullSync.description || 'Sync failed.'
-          fullSyncEl = (
-            <StatusButton
-              type="button"
-              $tone="error"
-              title="View full-sync error details"
-              onClick={() =>
-                setErrorModal({
-                  title: `Sync failed — ${pairing.ayonProjectName}`,
-                  message: errMsg,
-                  updatedAt: fullSync.updatedAt,
-                })
-              }
-            >
-              <Icon icon={meta.icon} style={{ fontSize: 16 }} />
-              <span>{meta.label}</span>
-            </StatusButton>
-          )
-        } else {
-          const tooltipParts = []
-          if (effectiveKey === 'retrying' && fullSync.error) {
-            tooltipParts.push(`Retrying after error: ${fullSync.error}`)
-          } else if (fullSync.description) {
-            tooltipParts.push(fullSync.description)
+      if (statusError && isSyncActive(fullSync)) {
+        fullSyncEl = (
+          <StatusIndicator
+            $tone="muted"
+            title="Sync status could not be refreshed; click Sync now or Refresh to retry."
+          >
+            <Icon icon="warning" style={{ fontSize: 16 }} />
+            <span>Status stale</span>
+          </StatusIndicator>
+        )
+      } else {
+        const effectiveKey =
+          fullSync.status === 'failed' && fullSync.retryable
+            ? 'retrying'
+            : fullSync.status
+        const meta = STATUS_META[effectiveKey]
+        if (meta) {
+          if (effectiveKey === 'failed') {
+            const errMsg =
+              fullSync.error || fullSync.description || 'Sync failed.'
+            fullSyncEl = (
+              <StatusButton
+                type="button"
+                $tone="error"
+                title="View full-sync error details"
+                onClick={() =>
+                  setErrorModal({
+                    title: `Sync failed — ${pairing.ayonProjectName}`,
+                    message: errMsg,
+                    updatedAt: fullSync.updatedAt,
+                  })
+                }
+              >
+                <Icon icon={meta.icon} style={{ fontSize: 16 }} />
+                <span>{meta.label}</span>
+              </StatusButton>
+            )
+          } else {
+            const tooltipParts = []
+            if (effectiveKey === 'retrying' && fullSync.error) {
+              tooltipParts.push(`Retrying after error: ${fullSync.error}`)
+            } else if (fullSync.description) {
+              tooltipParts.push(fullSync.description)
+            }
+            if (fullSync.updatedAt) {
+              tooltipParts.push(formatTimestamp(fullSync.updatedAt))
+            }
+            fullSyncEl = (
+              <StatusIndicator
+                $tone={meta.tone}
+                title={tooltipParts.join(' · ')}
+              >
+                <SpinningIcon
+                  $spinning={Boolean(meta.spin)}
+                  icon={meta.icon}
+                />
+                <span>{meta.label}</span>
+              </StatusIndicator>
+            )
           }
-          if (fullSync.updatedAt) {
-            tooltipParts.push(formatTimestamp(fullSync.updatedAt))
-          }
-          fullSyncEl = (
-            <StatusIndicator $tone={meta.tone} title={tooltipParts.join(' · ')}>
-              <SpinningIcon $spinning={Boolean(meta.spin)} icon={meta.icon} />
-              <span>{meta.label}</span>
-            </StatusIndicator>
-          )
         }
       }
     }
@@ -768,6 +817,7 @@ const PairingList = () => {
                           onSyncError={handleSyncError}
                           pairing={pairing}
                           syncState={projectStatus}
+                          statusStale={Boolean(statusError)}
                         />
                       </td>
                     </tr>

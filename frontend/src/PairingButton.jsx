@@ -139,15 +139,18 @@ const PairingButton = ({
   onSyncError,
   pairing,
   syncState,
+  statusStale = false,
 }) => {
   const [showPairingDialog, setShowPairingDialog] = useState(false)
   const [loading, setLoading] = useState(false)
 
   const fullSync = syncState?.fullSync
   const syncStatus = fullSync?.status
-  const isQueued = syncStatus === 'pending' || syncStatus === 'restarted'
-  const isInProgress = syncStatus === 'in_progress'
-  const isRetrying = syncStatus === 'failed' && Boolean(fullSync?.retryable)
+  const isQueued =
+    !statusStale && (syncStatus === 'pending' || syncStatus === 'restarted')
+  const isInProgress = !statusStale && syncStatus === 'in_progress'
+  const isRetrying =
+    !statusStale && syncStatus === 'failed' && Boolean(fullSync?.retryable)
   const isBusy = loading || isQueued || isInProgress || isRetrying
 
   const onSync = () => {

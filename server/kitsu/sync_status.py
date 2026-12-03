@@ -33,6 +33,9 @@ class SyncEventInfoModel(OPModel):
     description: str | None = Field(None, title="Event description")
     error: str | None = Field(None, title="Error message")
     created_at: str | None = Field(None, title="Creation timestamp")
+    started_at: str | None = Field(
+        None, title="Current sync attempt start timestamp"
+    )
     updated_at: str | None = Field(None, title="Last updated timestamp")
     retries: int | None = Field(None, title="Retry attempt count")
     retryable: bool = Field(
@@ -283,13 +286,18 @@ def _row_to_event_info(
         and retries is not None
         and retries <= SYNC_MAX_RETRIES
     )
+    payload_dict = _parse_json_dict(row["payload"])
+    started_at_raw = payload_dict.get("started_at") or _row_get(
+        row, "created_at"
+    )
     return SyncEventInfoModel(
         event_id=str(row["id"]),
         topic=str(row["topic"]),
         status=status,
         description=description,
-        error=_extract_error(row["payload"]),
+        error=_extract_error(payload_dict),
         created_at=_format_timestamp(_row_get(row, "created_at")),
+        started_at=_format_timestamp(started_at_raw),
         updated_at=_format_timestamp(row["updated_at"]),
         retries=retries,
         retryable=retryable,
