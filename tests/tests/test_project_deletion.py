@@ -10,31 +10,39 @@ from dotenv import load_dotenv
 
 
 @pytest.fixture(scope="module")
-def deletion_api():
-    """Connect without removing or replacing existing projects."""
+def deletion_version():
+    """Require an explicit addon version before connecting to AYON."""
     load_dotenv()
+    version = os.environ.get("AYON_KITSU_TEST_VERSION")
+    if not version:
+        pytest.skip("Set AYON_KITSU_TEST_VERSION to an isolated Kitsu addon")
+    return version
+
+
+@pytest.fixture(scope="module")
+def deletion_api(deletion_version):
+    """Connect and reject addon versions assigned to a bundle."""
     api = ayon_api.ServerAPI(
         os.environ.get("AYON_SERVER_URL", "http://localhost:5000"),
         token=os.environ.get("AYON_API_KEY"),
     )
     if not os.environ.get("AYON_API_KEY"):
         api.login("admin", "admin")
+    response = api.get("bundles", archived=True)
+    response.raise_for_status()
+    for bundle in response.data["bundles"]:
+        if bundle.get("addons", {}).get("kitsu") == deletion_version:
+            pytest.fail(
+                f"Kitsu {deletion_version} is in bundle {bundle['name']}. "
+                "Select an unbundled test version."
+            )
     return api
 
 
 @pytest.fixture(scope="module")
-def deletion_endpoint(deletion_api):
-    """Select the production addon or an explicitly selected test version."""
-    version = os.environ.get("AYON_KITSU_TEST_VERSION")
-    if not version:
-        response = deletion_api.get("addons")
-        response.raise_for_status()
-        version = next(
-            addon["productionVersion"]
-            for addon in response.data["addons"] if addon["name"] == "kitsu"
-        )
-    assert version, "A Kitsu addon version must be configured"
-    return f"addons/kitsu/{version}"
+def deletion_endpoint(deletion_version):
+    """Return the endpoint for the explicitly selected addon version."""
+    return f"addons/kitsu/{deletion_version}"
 
 
 @pytest.fixture
@@ -55,7 +63,6 @@ def disposable_project(deletion_api):
         yield name, {
             "id": kitsu_id,
             "type": "Project",
-            "ayon_server_url": deletion_api.base_url,
         }
     finally:
         response = deletion_api.delete(f"projects/{name}")

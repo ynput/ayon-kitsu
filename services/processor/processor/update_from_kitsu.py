@@ -39,7 +39,6 @@ def delete_project(parent: "KitsuProcessor", data: dict[str, str]):
     entity = {
         "id": data["project_id"],
         "type": "Project",
-        "ayon_server_url": ayon_api.get_base_url(),
     }
 
     response = ayon_api.post(

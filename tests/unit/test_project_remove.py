@@ -13,7 +13,7 @@ if find_spec("ayon_server") is None:
         "Project removal tests require AYON backend dependencies"
     )
 
-import httpx
+from api.projects import projects as ayon_projects
 from ayon_server.exceptions import NotFoundException
 
 from server.kitsu import push
@@ -28,49 +28,42 @@ class ProjectRemovalTests(unittest.IsolatedAsyncioTestCase):
         self.addon = SimpleNamespace(
             get_studio_settings=AsyncMock(return_value=self.settings)
         )
-        self.user = SimpleNamespace(name="test-manager")
+        self.user = SimpleNamespace(name="test-manager", is_manager=True)
         self.project = SimpleNamespace(
-            name="test_project", data={"kitsuProjectId": "kitsu-project-id"}
+            name="test_project",
+            data={"kitsuProjectId": "kitsu-project-id"},
+            skeleton=False,
+            delete=AsyncMock(),
         )
         self.entity = {
             "id": "kitsu-project-id",
             "type": "Project",
-            "ayon_server_url": "http://ayon.invalid",
         }
         self.payload = push.RemoveEntitiesRequestModel(
             project_name=self.project.name, entities=[self.entity]
         )
-        self.requests = []
-        self.status_code = 204
-        self.transport_error = None
-        client_cls = httpx.AsyncClient
-
-        def respond(request):
-            self.requests.append(request)
-            if self.transport_error:
-                raise self.transport_error
-            return httpx.Response(self.status_code)
-
         self.load = self.enterContext(
             patch.object(
                 push.ProjectEntity, "load",
                 new=AsyncMock(return_value=self.project),
             )
         )
-        self.session = self.enterContext(
+        self.trash = AsyncMock()
+        self.storage = self.enterContext(
             patch.object(
-                push.Session, "create",
-                new=AsyncMock(
-                    return_value=SimpleNamespace(token="test-token")
-                ),
+                ayon_projects.Storages, "project",
+                new=AsyncMock(return_value=SimpleNamespace(trash=self.trash)),
             )
         )
-        self.client = self.enterContext(
+        self.unassign_users = self.enterContext(
             patch.object(
-                push.httpx, "AsyncClient",
-                side_effect=lambda: client_cls(
-                    transport=httpx.MockTransport(respond)
-                ),
+                ayon_projects, "unassign_users_from_deleted_projects",
+                new_callable=AsyncMock,
+            )
+        )
+        self.dispatch = self.enterContext(
+            patch.object(
+                ayon_projects.EventStream, "dispatch", new_callable=AsyncMock,
             )
         )
         self.update = self.enterContext(
@@ -87,90 +80,87 @@ class ProjectRemovalTests(unittest.IsolatedAsyncioTestCase):
         result = await self.remove()
         self.assertEqual(result, {"folders": {}, "tasks": {}})
         self.load.assert_not_awaited()
-        self.session.assert_not_awaited()
-        self.client.assert_not_called()
+        self.project.delete.assert_not_awaited()
         self.update.assert_not_awaited()
 
-    async def test_enabled_setting_deletes_paired_project_through_rest(self):
+    async def test_enabled_setting_runs_backend_project_cleanup(self):
         self.settings.sync_settings.delete_projects = True
-        await self.remove()
-        self.load.assert_awaited_once_with(self.project.name)
-        self.session.assert_awaited_once_with(self.user)
-        self.update.assert_not_awaited()
-        self.assertEqual(len(self.requests), 1)
-        request = self.requests[0]
-        self.assertEqual(request.method, "DELETE")
-        self.assertEqual(
-            str(request.url), "http://ayon.invalid/api/projects/test_project"
+        self.payload.entities[0]["ayon_server_url"] = "https://other.invalid"
+        with (
+            patch.object(push.Session, "create") as create_session,
+            patch.object(push.httpx, "AsyncClient") as http_client,
+        ):
+            await self.remove()
+            create_session.assert_not_called()
+            http_client.assert_not_called()
+
+        self.project.delete.assert_awaited_once()
+        self.storage.assert_awaited_once_with(self.project.name)
+        self.trash.assert_awaited_once()
+        self.unassign_users.assert_awaited_once()
+        self.dispatch.assert_awaited_once_with(
+            "entity.project.deleted",
+            project=self.project.name,
+            description=f"Deleted project {self.project.name}",
         )
-        self.assertEqual(request.headers["Authorization"], "Bearer test-token")
+        self.update.assert_not_awaited()
 
     async def test_mismatched_pairing_is_not_deleted(self):
         self.settings.sync_settings.delete_projects = True
         self.project.data["kitsuProjectId"] = "another-kitsu-project"
         await self.remove()
-        self.session.assert_not_awaited()
-        self.client.assert_not_called()
+        self.project.delete.assert_not_awaited()
 
     async def test_unpaired_project_is_not_deleted(self):
         self.settings.sync_settings.delete_projects = True
         self.project.data.clear()
         await self.remove()
-        self.client.assert_not_called()
+        self.project.delete.assert_not_awaited()
 
     async def test_missing_id_is_rejected_before_deletion(self):
         self.settings.sync_settings.delete_projects = True
         self.payload.entities[0].pop("id")
         with self.assertRaisesRegex(ValueError, "Key 'id' not set"):
             await self.remove()
-        self.client.assert_not_called()
+        self.project.delete.assert_not_awaited()
 
     async def test_empty_id_is_rejected_before_deletion(self):
         self.settings.sync_settings.delete_projects = True
         self.payload.entities[0]["id"] = ""
         with self.assertRaisesRegex(ValueError, "cannot be empty"):
             await self.remove()
-        self.client.assert_not_called()
+        self.project.delete.assert_not_awaited()
 
     async def test_already_missing_project_is_a_noop(self):
         self.settings.sync_settings.delete_projects = True
         self.load.side_effect = NotFoundException("Already removed")
         self.assertEqual(await self.remove(), {"folders": {}, "tasks": {}})
-        self.client.assert_not_called()
+        self.project.delete.assert_not_awaited()
 
     async def test_duplicate_project_entry_reloads_deleted_project(self):
         self.settings.sync_settings.delete_projects = True
         self.payload.entities.append(dict(self.entity))
-        self.load.side_effect = [
-            self.project, NotFoundException("Already removed")
-        ]
+
+        async def mark_removed():
+            self.load.side_effect = NotFoundException("Already removed")
+
+        self.project.delete.side_effect = mark_removed
         await self.remove()
-        self.assertEqual(self.load.await_count, 2)
-        self.assertEqual(len(self.requests), 1)
+        self.project.delete.assert_awaited_once()
 
-    async def test_http_failure_is_not_reported_as_success(self):
+    async def test_backend_deletion_failure_is_not_reported_as_success(self):
         self.settings.sync_settings.delete_projects = True
-        for status in (403, 404, 500):
-            with self.subTest(status=status):
-                self.status_code = status
-                self.load.reset_mock()
-                with self.assertRaises(httpx.HTTPStatusError) as raised:
-                    await self.remove()
-                self.assertEqual(raised.exception.response.status_code, status)
-                self.load.assert_awaited_once_with(self.project.name)
-
-    async def test_transport_failure_is_not_reported_as_success(self):
-        self.settings.sync_settings.delete_projects = True
-        self.transport_error = httpx.ConnectError("Server unavailable")
-        with self.assertRaises(httpx.ConnectError):
+        self.project.delete.side_effect = RuntimeError("Could not delete")
+        with self.assertRaisesRegex(RuntimeError, "Could not delete"):
             await self.remove()
+        self.dispatch.assert_not_awaited()
 
     async def test_other_project_load_failures_are_not_swallowed(self):
         self.settings.sync_settings.delete_projects = True
         self.load.side_effect = RuntimeError("Database unavailable")
         with self.assertRaisesRegex(RuntimeError, "Database unavailable"):
             await self.remove()
-        self.client.assert_not_called()
+        self.project.delete.assert_not_awaited()
 
 
 if __name__ == "__main__":

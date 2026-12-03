@@ -26,10 +26,6 @@ class ProcessorProjectDeletionTests(unittest.TestCase):
         with (
             patch.object(update_from_kitsu.ayon_api, "post") as post,
             patch.object(
-                update_from_kitsu.ayon_api, "get_base_url",
-                return_value="http://ayon.invalid",
-            ),
-            patch.object(
                 update_from_kitsu.gazu.project, "get_project"
             ) as get_project,
         ):
@@ -42,7 +38,6 @@ class ProcessorProjectDeletionTests(unittest.TestCase):
                 entities=[{
                     "id": "deleted-kitsu-project",
                     "type": "Project",
-                    "ayon_server_url": "http://ayon.invalid",
                 }],
             )
             self.assertIs(result, post.return_value)
@@ -59,15 +54,9 @@ class ProcessorProjectDeletionTests(unittest.TestCase):
                 response = requests.Response()
                 response.status_code = status
                 response.url = "http://ayon.invalid/api/addons/kitsu/test/remove"
-                with (
-                    patch.object(
-                        update_from_kitsu.ayon_api, "post",
-                        return_value=RestApiResponse(response, data={}),
-                    ),
-                    patch.object(
-                        update_from_kitsu.ayon_api, "get_base_url",
-                        return_value="http://ayon.invalid",
-                    ),
+                with patch.object(
+                    update_from_kitsu.ayon_api, "post",
+                    return_value=RestApiResponse(response, data={}),
                 ):
                     with self.assertRaises(HTTPRequestError):
                         update_from_kitsu.delete_project(
@@ -78,17 +67,11 @@ class ProcessorProjectDeletionTests(unittest.TestCase):
         parent = SimpleNamespace(
             get_paired_ayon_project=lambda project_id: None,
         )
-        with (
-            patch.object(update_from_kitsu.ayon_api, "post") as post,
-            patch.object(
-                update_from_kitsu.ayon_api, "get_base_url"
-            ) as get_base_url,
-        ):
+        with patch.object(update_from_kitsu.ayon_api, "post") as post:
             self.assertIsNone(update_from_kitsu.delete_project(
                 parent, {"project_id": "unpaired-kitsu-project"}
             ))
             post.assert_not_called()
-            get_base_url.assert_not_called()
 
 
 if __name__ == "__main__":

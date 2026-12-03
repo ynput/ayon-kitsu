@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, Literal, get_args
 import httpx
 from nxtools import logging
 
+from api.projects.projects import delete_project as delete_ayon_project
 from ayon_server.auth.session import Session
 from ayon_server.entities import FolderEntity, ProjectEntity, UserEntity
 from ayon_server.exceptions import AyonException, NotFoundException
@@ -338,12 +339,12 @@ async def delete_project(
     project: "ProjectEntity",
     entity_dict: "EntityDict",
 ):
-    """Delete a paired AYON project through its complete REST workflow.
+    """Delete a paired AYON project using the backend's deletion workflow.
 
     Args:
         user: User requesting the deletion.
         project: AYON project to delete.
-        entity_dict: Deleted Kitsu project's ID and AYON server URL.
+        entity_dict: Removal event containing the deleted Kitsu project ID.
     """
     (deleted_kitsu_id,) = required_values(entity_dict, ["id"])
     paired_kitsu_id = project.data.get("kitsuProjectId")
@@ -354,14 +355,8 @@ async def delete_project(
         )
         return
 
-    session = await Session.create(user)
-    headers = {"Authorization": f"Bearer {session.token}"}
-    async with httpx.AsyncClient() as client:
-        response = await client.delete(
-            f"{entity_dict['ayon_server_url']}/api/projects/{project.name}",
-            headers=headers,
-        )
-        response.raise_for_status()
+    # Reuse the DELETE endpoint's cleanup without making an HTTP request.
+    await delete_ayon_project(user=user, project_name=project.name)
     logging.info(f"Deleted project '{project.name}'")
 
 
