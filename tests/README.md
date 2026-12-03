@@ -46,3 +46,33 @@ cd ayon-docker
 
 docker compose exec server ./reload.sh
 ```
+
+### Project deletion unit tests
+
+The tests in `unit/` mock the external effects of deletion. From the
+repository root, run
+the server tests in an AYON backend environment, with this repository on
+`PYTHONPATH`:
+
+```shell
+python -m unittest discover -s tests/unit -p test_project_remove.py -v
+```
+
+Run the event-handler tests with the processor dependencies installed:
+
+```shell
+PYTHONPATH=services/processor python -m unittest discover \
+    -s tests/unit -p test_project_delete_processor.py -v
+```
+
+### Project deletion integration tests
+
+`tests/test_project_deletion.py` temporarily changes the deletion setting
+while testing disposable projects. Use a test server and set
+`AYON_KITSU_TEST_VERSION` to an installed Kitsu addon version that is unused
+by any bundle. The tests skip when no version is set and reject versions
+assigned to a bundle. Each test restores the settings it changed.
+
+```shell
+poetry run pytest tests/test_project_deletion.py -v
+```
