@@ -63,7 +63,7 @@ def create_or_update_asset(parent: "KitsuProcessor", data: dict[str, str]):
         project_name=project_name,
         entities=[entity],
     )
-        # Re-parent after push so the folder is guaranteed to exist in AYON
+       # Re-parent after push so the folder is guaranteed to exist in AYON
     if parent.settings.get("sync_settings", {}).get(
         "reparent_existing_assets", True
     ):
