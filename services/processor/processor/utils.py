@@ -177,10 +177,17 @@ def move_folders_by_asset_type(
             f"Moving asset '{entity.get('name')}' to asset type "
             f"'{entity.get('asset_type_name')}'"
         )
+        update_kwargs: dict[str, Any] = {"parent_id": desired_parent_id}
+        entity_name = entity.get("name")
+        if entity_name:
+            desired_name = slugify(entity_name, separator="_")
+            if desired_name and desired_name != asset_folder.get("name"):
+                update_kwargs["name"] = desired_name
+                update_kwargs["label"] = entity_name
         ayon_api.update_folder(
             project_name,
             asset_folder["id"],
-            parent_id=desired_parent_id,
+            **update_kwargs,
         )
 
 

@@ -149,3 +149,103 @@ def test_project_full_sync_moves_existing_assets_before_push(monkeypatch):
         ("move", "AYON_Project", 1),
         ("post", "/addons/kitsu/1.2.9/push"),
     ]
+
+
+def test_move_folders_by_asset_type_applies_rename_with_move(monkeypatch):
+    """Renaming and moving an asset updates name/label with parent_id.
+
+    Prevents a 409 conflict when Props/car becomes Vehicles/van while
+    Vehicles/car already exists in AYON.
+    """
+    from processor import utils
+
+    folders = {
+        "assets-root": {
+            "id": "assets-root",
+            "name": "Assets",
+            "parentId": None,
+            "folderType": "Folder",
+            "data": {"kitsuId": "asset"},
+        },
+        "props-id": {
+            "id": "props-id",
+            "name": "props",
+            "parentId": "assets-root",
+            "folderType": "Folder",
+            "data": {"kitsuId": "type-props"},
+        },
+        "vehicles-id": {
+            "id": "vehicles-id",
+            "name": "vehicles",
+            "parentId": "assets-root",
+            "folderType": "Folder",
+            "data": {"kitsuId": "type-vehicles"},
+        },
+        "existing-vehicle-car": {
+            "id": "existing-vehicle-car",
+            "name": "car",
+            "parentId": "vehicles-id",
+            "folderType": "Asset",
+            "data": {"kitsuId": "kitsu-other-car"},
+        },
+        "moving-asset": {
+            "id": "moving-asset",
+            "name": "car",
+            "parentId": "props-id",
+            "folderType": "Asset",
+            "data": {"kitsuId": "kitsu-moving-asset"},
+        },
+    }
+
+    monkeypatch.setattr(
+        ayon_api, "get_folders", lambda *_a, **_k: list(folders.values())
+    )
+    monkeypatch.setattr(ayon_api, "get_products", lambda *_a, **_k: [])
+
+    update_calls = []
+
+    def _fake_update_folder(project_name, folder_id, **kwargs):
+        # Enforce AYON's unique (parentId, name) sibling constraint
+        folder = folders[folder_id]
+        new_parent = kwargs.get("parent_id", folder["parentId"])
+        new_name = kwargs.get("name", folder["name"])
+        for fid, other in folders.items():
+            if (
+                fid != folder_id
+                and other["parentId"] == new_parent
+                and other["name"] == new_name
+            ):
+                raise RuntimeError(
+                    f"409 Conflict: duplicate sibling {new_parent}/{new_name}"
+                )
+        folder["parentId"] = new_parent
+        folder["name"] = new_name
+        update_calls.append((project_name, folder_id, kwargs))
+
+    monkeypatch.setattr(ayon_api, "update_folder", _fake_update_folder)
+
+    utils.move_folders_by_asset_type(
+        "AYON_Project",
+        [
+            {
+                "id": "kitsu-moving-asset",
+                "name": "Red Van",
+                "entity_type_id": "type-vehicles",
+                "asset_type_name": "Vehicles",
+            }
+        ],
+    )
+
+    assert update_calls == [
+        (
+            "AYON_Project",
+            "moving-asset",
+            {
+                "parent_id": "vehicles-id",
+                "name": "red_van",
+                "label": "Red Van",
+            },
+        )
+    ]
+    assert folders["moving-asset"]["parentId"] == "vehicles-id"
+    assert folders["moving-asset"]["name"] == "red_van"
