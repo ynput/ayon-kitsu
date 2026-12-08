@@ -132,10 +132,12 @@ class CustomCommentTemplateModel(BaseSettingsModel):
 
 class IntegrateKitsuNotes(BaseSettingsModel):
     set_status_note: bool = SettingsField(
+        False,
         title="Set status on note",
         description="Change the Kitsu task status when the note is posted.",
     )
     note_status_shortname: str = SettingsField(
+        "",
         title="Note shortname",
         description=(
             "Short name of the Kitsu status to set. It must match the Kitsu"
@@ -153,6 +155,7 @@ class IntegrateKitsuNotes(BaseSettingsModel):
 
 class IntegrateKitsuReviews(BaseSettingsModel):
     normalize_movie: bool = SettingsField(
+        False,
         title="Normalize movie",
         description=(
             "When enabled, Kitsu will transcode uploaded movie previews"
@@ -160,6 +163,7 @@ class IntegrateKitsuReviews(BaseSettingsModel):
         ),
     )
     match_version_number: bool = SettingsField(
+        False,
         title="Match version number",
         description=(
             "Set Kitsu note revision to match AYON version number.\n\n"
