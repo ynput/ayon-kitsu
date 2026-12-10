@@ -214,10 +214,43 @@ def test_full_sync(gazu, processor, monkeypatch, mocker):
     # mocker patches
     log_info = mocker.patch.object(logging, "info")
     api_patch = mocker.patch.object(ayon_api, "post")
+    mocker.patch.object(
+        ayon_api,
+        "get_project",
+        return_value={
+            "folderTypes": [
+                {"name": "Asset"},
+                {"name": "Episode"},
+                {"name": "Sequence"},
+                {"name": "Shot"},
+            ],
+            "taskTypes": [
+                {"name": "Animation"},
+                {"name": "Compositing"},
+            ],
+            "statuses": [{"name": "Todo"}, {"name": "Approved"}],
+        },
+    )
+    update_project = mocker.patch.object(ayon_api, "update_project")
+    mocker.patch.object(ayon_api, "get_folders", return_value=[])
+    mocker.patch.object(ayon_api, "get_tasks", return_value=[])
+    send_ops = mocker.patch.object(
+        ayon_api.get_server_api_connection(),
+        "send_background_batch_operations",
+    )
 
     processor.entrypoint = "/addons/kitsu/9.9.9"
-    processor.settings = {}
-    res = fullsync.project_full_sync(processor, PROJECT_ID, "AYON_Project")
+    processor.settings = {
+        "sync_settings": {
+            "sync_users": {"enabled": True},
+            "sync_casting": {"enabled": False},
+            "default_sync_info": {
+                "default_task_info": [],
+                "default_status_info": [],
+            },
+        }
+    }
+    fullsync.project_full_sync(processor, PROJECT_ID, "AYON_Project")
 
     # assert logging
     log_calls = log_info.call_args_list
@@ -228,11 +261,36 @@ def test_full_sync(gazu, processor, monkeypatch, mocker):
         "Full Sync for project AYON_Project completed in "
     )
 
-    # assert ayon api call
-    api_patch.assert_called_once()
-    args = api_patch.call_args.args
-    kwargs = api_patch.call_args.kwargs
+    # the missing folder types are added to the project
+    update_project.assert_called_once()
+    assert update_project.call_args.kwargs["folder_types"] == [
+        {"name": "Asset"},
+        {"name": "Episode"},
+        {"name": "Sequence"},
+        {"name": "Shot"},
+        {"name": "Edit", "shortName": "ed", "icon": "cut"},
+        {"name": "Concept", "shortName": "co", "icon": "image"},
+    ]
 
-    assert args[0] == "/addons/kitsu/9.9.9/push"
-    assert kwargs["project_name"] == "AYON_Project"
-    assert len(kwargs["entities"]) == 19
+    # folders and tasks are sent as a single background batch
+    send_ops.assert_called_once()
+    assert send_ops.call_args.args[0] == "AYON_Project"
+    assert send_ops.call_args.kwargs["wait"] is True
+    operations = send_ops.call_args.args[1]
+    assert len(operations) == 22
+    assert {op["type"] for op in operations} == {"create"}
+
+    folder_ops = [op for op in operations if op["entityType"] == "folder"]
+    task_ops = [op for op in operations if op["entityType"] == "task"]
+    assert len(folder_ops) == 20
+    assert len(task_ops) == 2
+
+    kitsu_ids = {op["data"]["data"]["kitsuId"] for op in folder_ops}
+    assert {"episodes", "concepts", "edits", "asset"} <= kitsu_ids
+    assert {"episode-id-1", "sequence-id-1", "shot-id-1"} <= kitsu_ids
+
+    # persons are still pushed through the /push endpoint
+    api_patch.assert_called_once()
+    assert api_patch.call_args.args[0] == "/addons/kitsu/9.9.9/push"
+    assert api_patch.call_args.kwargs["project_name"] == "AYON_Project"
+    assert len(api_patch.call_args.kwargs["entities"]) == 3

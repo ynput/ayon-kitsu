@@ -3,11 +3,18 @@ from typing import TYPE_CHECKING, Any
 
 import ayon_api
 import gazu
+from ayon_api.operations import OperationsSession
 from nxtools import logging
 
 if TYPE_CHECKING:
     from .processor import KitsuProcessor
 
+from .sync_operations import (
+    add_folder_operation,
+    add_task_operation,
+    ensure_project_types,
+    get_existing_ayon_entities,
+)
 from .utils import (
     get_asset_types,
     get_ayon_users_by_email,
@@ -173,10 +180,11 @@ def project_full_sync(
     """
     start_time = time.time()
     logging.info(f"Syncing kitsu project {kitsu_project_id} to {project_name}")
+
+    # Fetch all Kitsu entities for the project.
     asset_types = get_asset_types(kitsu_project_id)
     task_statuses = get_statuses()
     task_types = get_task_types(kitsu_project_id)
-    persons_to_update = get_persons_to_update(parent.entrypoint)
 
     assets = get_assets(kitsu_project_id, asset_types)
     tasks = get_tasks(
@@ -185,11 +193,6 @@ def project_full_sync(
         task_statuses,
         get_persons_by_id(),
     )
-    sync_casting_settings = (
-        parent.settings.get("sync_settings", {})
-        .get("sync_casting", {})
-    )
-    casting_enabled = sync_casting_settings.get("enabled", False)
 
     episodes = gazu.shot.all_episodes_for_project(kitsu_project_id)
     seqs = gazu.shot.all_sequences_for_project(kitsu_project_id)
@@ -203,27 +206,43 @@ def project_full_sync(
     except Exception:
         concepts = []
 
-    entities = (
-        persons_to_update
-        + assets
-        + episodes
-        + seqs
-        + shots
-        + edits
-        + concepts
-        + tasks
-    )
-    if casting_enabled:
-        entities += get_casting_links(shots, assets)
+    # Ensure the project anatomy knows the Kitsu types before writing.
+    ensure_project_types(project_name, kitsu_project_id, parent.settings)
 
-    for entity in entities:
+    # Build one ordered operations batch and send it in the background.
+    folders_by_kitsu_id, tasks_by_kitsu_id = get_existing_ayon_entities(
+        project_name
+    )
+    session = OperationsSession()
+    for entity in episodes + seqs + shots + assets + concepts + edits:
+        add_folder_operation(
+            session, project_name, folders_by_kitsu_id, entity
+        )
+    for entity in tasks:
+        add_task_operation(
+            session,
+            project_name,
+            folders_by_kitsu_id,
+            tasks_by_kitsu_id,
+            entity,
+        )
+    session.commit()
+
+    # Persons and casting still go through the legacy /push endpoint.
+    sync_settings = parent.settings["sync_settings"]
+    push_entities: list[dict[str, Any]] = []
+    if sync_settings["sync_users"]["enabled"]:
+        push_entities += get_persons_to_update(parent.entrypoint)
+    if sync_settings["sync_casting"]["enabled"]:
+        push_entities += get_casting_links(shots, assets)
+    for entity in push_entities:
         entity["ayon_server_url"] = ayon_api.get_base_url()
-
-    ayon_api.post(
-        f"{parent.entrypoint}/push",
-        project_name=project_name,
-        entities=entities,
-    )
+    if push_entities:
+        ayon_api.post(
+            f"{parent.entrypoint}/push",
+            project_name=project_name,
+            entities=push_entities,
+        )
 
     # Re-parent assets whose type changed while the processor was offline
     move_folders_by_asset_type(project_name, assets)
