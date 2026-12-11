@@ -210,6 +210,27 @@ def test_full_sync(gazu, processor, monkeypatch, mocker):
         "all_concepts_for_project",
         lambda x: mock_data.all_concepts_for_project,
     )
+    project = {
+        "id": PROJECT_ID,
+        "type": "Project",
+        "project_status_id": "open",
+        "task_types": ["task-type-id-1", "task-type-id-2"],
+        "task_types_priority": {},
+    }
+    monkeypatch.setattr(gazu.project, "get_project", lambda x: dict(project))
+    monkeypatch.setattr(
+        gazu.project,
+        "get_project_status_by_name",
+        lambda name: {"id": "open"},
+    )
+    monkeypatch.setattr(
+        gazu.project, "all_open_projects", lambda: [dict(project)]
+    )
+    monkeypatch.setattr(
+        gazu.task,
+        "all_task_types",
+        lambda: mock_data.all_task_types_for_project,
+    )
 
     # mocker patches
     log_info = mocker.patch.object(logging, "info")
@@ -289,8 +310,10 @@ def test_full_sync(gazu, processor, monkeypatch, mocker):
     assert {"episodes", "concepts", "edits", "asset"} <= kitsu_ids
     assert {"episode-id-1", "sequence-id-1", "shot-id-1"} <= kitsu_ids
 
-    # persons are still pushed through the /push endpoint
+    # persons and the project entity go through the /push endpoint
     api_patch.assert_called_once()
     assert api_patch.call_args.args[0] == "/addons/kitsu/9.9.9/push"
     assert api_patch.call_args.kwargs["project_name"] == "AYON_Project"
-    assert len(api_patch.call_args.kwargs["entities"]) == 3
+    pushed = api_patch.call_args.kwargs["entities"]
+    assert len(pushed) == 4
+    assert any(entity["type"] == "Project" for entity in pushed)

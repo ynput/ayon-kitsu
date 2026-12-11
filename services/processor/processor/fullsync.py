@@ -20,6 +20,7 @@ from .utils import (
     get_ayon_users_by_email,
     get_persons_by_id,
     get_persons_to_update,
+    get_project_entity,
     get_statuses,
     get_task_persons,
     get_task_types,
@@ -181,10 +182,17 @@ def project_full_sync(
     start_time = time.time()
     logging.info(f"Syncing kitsu project {kitsu_project_id} to {project_name}")
 
+    if not (
+        gazu.project.get_project(kitsu_project_id)["project_status_id"]
+        == gazu.project.get_project_status_by_name("Open")["id"]
+    ):
+        logging.info(f"Skipping {project_name} as it's closed in kitsu")
+        return
+
     # Fetch all Kitsu entities for the project.
     asset_types = get_asset_types(kitsu_project_id)
     task_statuses = get_statuses()
-    task_types = get_task_types(kitsu_project_id)
+    task_types = get_task_types(kitsu_project_id, ordered_list=True)
 
     assets = get_assets(kitsu_project_id, asset_types)
     tasks = get_tasks(
@@ -228,21 +236,21 @@ def project_full_sync(
         )
     session.commit()
 
-    # Persons and casting still go through the legacy /push endpoint.
+    # Persons, project anatomy and casting go through /push.
     sync_settings = parent.settings["sync_settings"]
     push_entities: list[dict[str, Any]] = []
     if sync_settings["sync_users"]["enabled"]:
         push_entities += get_persons_to_update(parent.entrypoint)
+    push_entities.append(get_project_entity(kitsu_project_id))
     if sync_settings["sync_casting"]["enabled"]:
         push_entities += get_casting_links(shots, assets)
     for entity in push_entities:
         entity["ayon_server_url"] = ayon_api.get_base_url()
-    if push_entities:
-        ayon_api.post(
-            f"{parent.entrypoint}/push",
-            project_name=project_name,
-            entities=push_entities,
-        )
+    ayon_api.post(
+        f"{parent.entrypoint}/push",
+        project_name=project_name,
+        entities=push_entities,
+    )
 
     # Re-parent assets whose type changed while the processor was offline
     move_folders_by_asset_type(project_name, assets)
