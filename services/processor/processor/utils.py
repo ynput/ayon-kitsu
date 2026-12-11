@@ -1,12 +1,98 @@
 """Utils shared between fullsync.py and update_from_kitsu.py."""
 
+import contextlib
 import re
 import unicodedata
 from typing import Iterable, Optional, Any
 
+
 import ayon_api
 import gazu
 from nxtools import logging, slugify
+
+
+def parse_attrib(source: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """Convert a Kitsu entity data dict into AYON folder attributes.
+
+    Args:
+        source: Kitsu entity data with keys like fps, frame_in, frame_out,
+            resolution, description, start_date and end_date.
+
+    Returns:
+        The matching AYON attributes.
+    """
+    result = {}
+    if source is None:
+        return result
+    # Map Kitsu data keys onto AYON attribute names.
+    for key, value in source.items():
+        if value is None:
+            continue
+
+        if key == "fps":
+            with contextlib.suppress(ValueError):
+                result["fps"] = float(value)
+        elif key == "frame_in":
+            with contextlib.suppress(ValueError):
+                result["frameStart"] = int(value)
+        elif key == "frame_out":
+            with contextlib.suppress(ValueError):
+                result["frameEnd"] = int(value)
+        elif key == "resolution" and value:
+            try:
+                result["resolutionWidth"] = int(value.split("x")[0])
+                result["resolutionHeight"] = int(value.split("x")[1])
+            except (IndexError, ValueError):
+                pass
+        elif key == "description":
+            result["description"] = value
+        elif key == "start_date" and value:
+            result["startDate"] = value + "T00:00:00Z"
+        elif key == "end_date" and value:
+            result["endDate"] = value + "T00:00:00Z"
+
+    return result
+
+
+def calculate_end_frame(
+    entity_dict: dict[str, Any], folder: dict[str, Any]
+) -> Optional[int]:
+    """Calculate the end frame of a Kitsu entity.
+
+    Args:
+        entity_dict: Kitsu entity with its data and optional nb_frames.
+        folder: AYON folder dict used as the frameStart fallback.
+
+    Returns:
+        The end frame, or None when it cannot be computed.
+    """
+    data = entity_dict.get("data")
+    if not isinstance(data, dict):
+        return None
+
+    # Prefer an explicit frame_out, else derive it from frame_in + nb_frames.
+    if data.get("frame_out"):
+        return data["frame_out"]
+
+    if entity_dict.get("nb_frames"):
+        frame_start = data.get("frame_in")
+        if frame_start is None:
+            frame_start = (folder.get("attrib") or {}).get("frameStart")
+        if frame_start is not None:
+            return int(frame_start) + int(entity_dict["nb_frames"]) - 1
+    return None
+
+
+def create_name_and_label(kitsu_name: str) -> dict[str, str]:
+    """Build an AYON name and label from a Kitsu name.
+
+    Args:
+        kitsu_name: The raw Kitsu entity name.
+
+    Returns:
+        A dict with the slugified ``name`` and the raw ``label``.
+    """
+    return {"name": slugify(kitsu_name, separator="_"), "label": kitsu_name}
 
 
 def get_ayon_folders_by_kitsu_ids(
@@ -30,7 +116,7 @@ def get_ayon_folders_by_kitsu_ids(
         folder_types=folder_types,
         fields={"id", "name", "parentId", "folderType", "data"},
     ):
-        folder_kitsu_id = (folder.get("data") or {}).get("kitsuId")
+        folder_kitsu_id = folder["data"].get("kitsuId")
         if folder_kitsu_id in kitsu_ids:
             result[folder_kitsu_id] = folder
 

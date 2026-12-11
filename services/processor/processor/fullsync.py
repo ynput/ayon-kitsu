@@ -1,13 +1,21 @@
 import time
+from collections import Counter
 from typing import TYPE_CHECKING, Any
 
 import ayon_api
 import gazu
+from ayon_api.operations import OperationsSession
 from nxtools import logging
 
 if TYPE_CHECKING:
     from .processor import KitsuProcessor
 
+from .sync_operations import (
+    add_folder_operation,
+    add_task_operation,
+    ensure_project_types,
+    get_existing_ayon_entities,
+)
 from .utils import (
     get_asset_types,
     get_ayon_users_by_email,
@@ -182,10 +190,10 @@ def project_full_sync(
         logging.info(f"Skipping {project_name} as it's closed in kitsu")
         return
 
+    # Fetch all Kitsu entities for the project.
     asset_types = get_asset_types(kitsu_project_id)
     task_statuses = get_statuses()
     task_types = get_task_types(kitsu_project_id, ordered_list=True)
-    persons_to_update = get_persons_to_update(parent.entrypoint)
 
     assets = get_assets(kitsu_project_id, asset_types)
     tasks = get_tasks(
@@ -194,11 +202,22 @@ def project_full_sync(
         task_statuses,
         get_persons_by_id(),
     )
-    sync_casting_settings = (
-        parent.settings.get("sync_settings", {})
-        .get("sync_casting", {})
-    )
-    casting_enabled = sync_casting_settings.get("enabled", False)
+
+    # Skip tasks whose task type is not enabled on the project.
+    skipped_tasks = [task for task in tasks if "task_type_name" not in task]
+    if skipped_tasks:
+        type_names = {
+            task_type["id"]: task_type["name"]
+            for task_type in gazu.task.all_task_types()
+        }
+        counts = Counter(task["task_type_id"] for task in skipped_tasks)
+        for task_type_id, count in counts.items():
+            logging.error(
+                f"Skipped {count} task(s) whose task type is not enabled"
+                " on the project:"
+                f" {type_names.get(task_type_id, task_type_id)!r}"
+            )
+        tasks = [task for task in tasks if "task_type_name" in task]
 
     episodes = gazu.shot.all_episodes_for_project(kitsu_project_id)
     seqs = gazu.shot.all_sequences_for_project(kitsu_project_id)
@@ -212,29 +231,42 @@ def project_full_sync(
     except Exception:
         concepts = []
 
-    entities = (
-        persons_to_update
-        + assets
-        + episodes
-        + seqs
-        + shots
-        + edits
-        + concepts
-        + tasks
+    # Ensure the project anatomy knows the Kitsu types before writing.
+    ensure_project_types(project_name, kitsu_project_id, parent.settings)
+
+    # Build one ordered operations batch and send it in the background.
+    folders_by_kitsu_id, tasks_by_kitsu_id = get_existing_ayon_entities(
+        project_name
     )
+    session = OperationsSession()
+    for entity in episodes + seqs + shots + assets + concepts + edits:
+        add_folder_operation(
+            session, project_name, folders_by_kitsu_id, entity
+        )
+    for entity in tasks:
+        add_task_operation(
+            session,
+            project_name,
+            folders_by_kitsu_id,
+            tasks_by_kitsu_id,
+            entity,
+        )
+    session.commit()
 
-    entities.append(get_project_entity(kitsu_project_id))
-
-    if casting_enabled:
-        entities += get_casting_links(shots, assets)
-
-    for entity in entities:
+    # Persons, project anatomy and casting go through /push.
+    sync_settings = parent.settings["sync_settings"]
+    push_entities: list[dict[str, Any]] = []
+    if sync_settings["sync_users"]["enabled"]:
+        push_entities += get_persons_to_update(parent.entrypoint)
+    push_entities.append(get_project_entity(kitsu_project_id))
+    if sync_settings["sync_casting"]["enabled"]:
+        push_entities += get_casting_links(shots, assets)
+    for entity in push_entities:
         entity["ayon_server_url"] = ayon_api.get_base_url()
-
     ayon_api.post(
         f"{parent.entrypoint}/push",
         project_name=project_name,
-        entities=entities,
+        entities=push_entities,
     )
 
     # Re-parent assets whose type changed while the processor was offline
