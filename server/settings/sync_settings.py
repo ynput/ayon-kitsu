@@ -44,7 +44,7 @@ class SyncUsers(BaseSettingsModel):
     enabled: bool = SettingsField(True)
     default_password: str = SettingsField("", title="Default Password")
     access_group: str = SettingsField(
-        "",
+        "kitsu_group",
         title="Access Group",
         description=(
             "AYON access group given to synced users. It is created when it"
