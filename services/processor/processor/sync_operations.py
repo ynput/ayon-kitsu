@@ -1,5 +1,6 @@
 """Build AYON sync operations from Kitsu entities for the processor."""
 
+import re
 from typing import Any, Optional
 
 import ayon_api
@@ -31,6 +32,14 @@ CONSTANT_KITSU_MODELS: dict[str, dict[str, str]] = {
         "icon": "image",
     },
 }
+
+# AYON folder/task name and label patterns. Mirrors the AYON server
+# FolderPostModel/TaskPostModel schema; duplicated here because the processor
+# is deployed separately from the addon server.
+ENTITY_NAME_REGEX = re.compile(
+    r"^[a-zA-Z0-9_]([a-zA-Z0-9_\.\-]*[a-zA-Z0-9_])?$"
+)
+ENTITY_LABEL_REGEX = re.compile(r"^[^';]*$")
 
 
 def get_existing_ayon_entities(
@@ -227,13 +236,19 @@ def get_folder_parent(
             return parent
 
         name_label = create_name_and_label(entity["asset_type_name"])
-        if not name_label["name"]:
-            # An empty asset-type name cannot produce a valid folder name.
+        if not (
+            ENTITY_NAME_REGEX.fullmatch(name_label["name"])
+            and ENTITY_LABEL_REGEX.fullmatch(name_label["label"])
+        ):
+            # No valid type folder can be named: place the asset under Assets.
             logging.warning(
-                f"Asset type name is empty for {entity['name']}"
-                f" ({entity_type_id}). Skipping."
+                f"Asset type name {entity['asset_type_name']!r} is not a"
+                f" valid AYON name/label for asset {entity['name']}"
+                f" ({entity_type_id}); placing directly under Assets."
             )
-            return None
+            return get_folder_root(
+                session, project_name, folders_by_kitsu_id, "Assets", "asset"
+            )
 
         assets_root = get_folder_root(
             session, project_name, folders_by_kitsu_id, "Assets", "asset"
@@ -294,6 +309,15 @@ def add_folder_operation(
         entity: The Kitsu entity to sync.
     """
     name_label = create_name_and_label(entity["name"])
+    if not (
+        ENTITY_NAME_REGEX.fullmatch(name_label["name"])
+        and ENTITY_LABEL_REGEX.fullmatch(name_label["label"])
+    ):
+        logging.warning(
+            f"Skipping {entity['type']} {entity['name']!r} ({entity['id']}):"
+            " name is not a valid AYON name/label."
+        )
+        return
     data = dict(entity["data"] or {})
     if entity["description"]:
         data["description"] = entity["description"]
@@ -364,10 +388,22 @@ def add_task_operation(
         entity: The Kitsu task to sync.
     """
     if "task_type_name" not in entity:
-        logging.warning(f"Task type not found for {entity['name']}")
+        logging.debug(
+            f"Task type {entity.get('task_type_id')!r} not found for task"
+            f" {entity['name']!r} ({entity['id']}); skipping."
+        )
         return
 
     name_label = create_name_and_label(entity["name"])
+    if not (
+        ENTITY_NAME_REGEX.fullmatch(name_label["name"])
+        and ENTITY_LABEL_REGEX.fullmatch(name_label["label"])
+    ):
+        logging.warning(
+            f"Skipping task {entity['name']!r} ({entity['id']}): name is not"
+            " a valid AYON name/label."
+        )
+        return
     # Update an existing task with only the changed fields.
     if existing := tasks_by_kitsu_id.get(entity["id"]):
         changes = prepare_changes(
@@ -390,8 +426,8 @@ def add_task_operation(
     # New task: attach it to the parent folder resolved through the id map.
     if not (parent := folders_by_kitsu_id.get(entity["entity_id"])):
         logging.warning(
-            f"The type '{entity['name']}' isn't implemented yet."
-            " Currently they aren't supported"
+            f"Parent folder not found for task {entity['name']!r}"
+            f" ({entity['entity_id']}); skipping."
         )
         return
 

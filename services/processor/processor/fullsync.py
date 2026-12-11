@@ -1,4 +1,5 @@
 import time
+from collections import Counter
 from typing import TYPE_CHECKING, Any
 
 import ayon_api
@@ -201,6 +202,22 @@ def project_full_sync(
         task_statuses,
         get_persons_by_id(),
     )
+
+    # Skip tasks whose task type is not enabled on the project.
+    skipped_tasks = [task for task in tasks if "task_type_name" not in task]
+    if skipped_tasks:
+        type_names = {
+            task_type["id"]: task_type["name"]
+            for task_type in gazu.task.all_task_types()
+        }
+        counts = Counter(task["task_type_id"] for task in skipped_tasks)
+        for task_type_id, count in counts.items():
+            logging.error(
+                f"Skipped {count} task(s) whose task type is not enabled"
+                " on the project:"
+                f" {type_names.get(task_type_id, task_type_id)!r}"
+            )
+        tasks = [task for task in tasks if "task_type_name" in task]
 
     episodes = gazu.shot.all_episodes_for_project(kitsu_project_id)
     seqs = gazu.shot.all_sequences_for_project(kitsu_project_id)
