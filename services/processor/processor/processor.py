@@ -45,6 +45,10 @@ EVENT_WATCHDOG_MAX_DISCONNECTED = 120
 # Delay between reconnect attempts of the Kitsu event client.
 EVENT_RECONNECT_DELAY = 10
 
+# Slow AYON writes can exceed the default 10s request timeout and trigger
+# silent retries. AYON_SERVER_TIMEOUT can override this value.
+REQUEST_TIMEOUT = float(os.environ.get("AYON_SERVER_TIMEOUT") or 60)
+
 
 class KitsuServerError(Exception):
     pass
@@ -70,6 +74,8 @@ class KitsuProcessor:
             time.sleep(10)
             print("KitsuProcessor failed to connect to Ayon")
             sys.exit(1)
+
+        ayon_api.set_timeout(REQUEST_TIMEOUT)
 
         #
         # Load settings and stuff...
