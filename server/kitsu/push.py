@@ -911,8 +911,11 @@ async def push_entities(
         except Exception as e:
             # One invalid entity must not stop the sync of the others.
             failed.append(entity_dict["id"])
+            # Persons have a full_name, SyncCasting entities have no name.
+            name = entity_dict.get("name") or entity_dict.get("full_name")
             logging.error(
-                f"Cannot sync {entity_dict['type']} {entity_dict['id']}: {e!r}"
+                f"Cannot sync {entity_dict['type']} {name!r}"
+                f" ({entity_dict['id']}): {e!r}"
             )
 
     logging.info(
