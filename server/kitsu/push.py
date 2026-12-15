@@ -327,8 +327,16 @@ async def sync_project(
         return
 
     await addon.ensure_kitsu(mock)
-    anatomy = await get_kitsu_project_anatomy(addon, entity_id, project)
+    anatomy = await get_kitsu_project_anatomy(
+        addon,
+        entity_id,
+        project,
+        task_type_order=entity_dict.get("task_types"),
+    )
     anatomy_data = anatomy_to_project_data(anatomy)
+    anatomy_data["task_types"] = await retain_in_use_task_types(
+        project, anatomy_data["task_types"]
+    )
 
     await update_project(project.name, **anatomy_data)
 
@@ -458,6 +466,29 @@ async def sync_folder(
                 f"Updating {entity_dict['type']} '{entity_dict['name']}'"
             )
             existing_folders[entity_dict["id"]] = target_folder.id
+
+
+async def retain_in_use_task_types(
+    project: "ProjectEntity",
+    task_types: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Keep task types still used by AYON tasks but no longer listed in Kitsu.
+
+    Removing a task type referenced by existing tasks makes AYON reject the
+    project update.
+    """
+    used_names = {
+        row["task_type"]
+        for row in await Postgres.fetch(
+            f"SELECT DISTINCT task_type FROM project_{project.name}.tasks"
+        )
+    }
+    new_names = {task_type["name"] for task_type in task_types}
+    return task_types + [
+        task_type
+        for task_type in project.task_types
+        if task_type["name"] in used_names - new_names
+    ]
 
 
 async def ensure_task_type(
@@ -844,6 +875,7 @@ async def push_entities(
     tasks = {}
     users = {}
     status_cache = TaskStatusCache()
+    failed = []
 
     settings = await addon.get_studio_settings()
     for entity_dict in payload.entities:
@@ -857,61 +889,79 @@ async def push_entities(
             )
             continue
 
-        if entity_dict["type"] == "Project":
-            await sync_project(
-                addon, user, project, entity_dict, payload.mock
-            )
-        elif entity_dict["type"] == "Person":
-            if settings.sync_settings.sync_users.enabled:
-                await create_access_group(
-                    addon,
-                    user,
-                    entity_dict,
+        try:
+            if entity_dict["type"] == "Project":
+                await sync_project(
+                    addon, user, project, entity_dict, payload.mock
                 )
-                await sync_person(
-                    addon,
-                    user,
-                    users,
-                    entity_dict,
-                )
-        elif entity_dict["type"] == "SyncCasting":
-            if project:
-                await sync_casting(
+            elif entity_dict["type"] == "Person":
+                if settings.sync_settings.sync_users.enabled:
+                    await create_access_group(
+                        addon,
+                        user,
+                        entity_dict,
+                    )
+                    await sync_person(
+                        addon,
+                        user,
+                        users,
+                        entity_dict,
+                    )
+            elif entity_dict["type"] == "SyncCasting":
+                if project:
+                    await sync_casting(
+                        addon,
+                        user,
+                        project,
+                        entity_dict,
+                        settings,
+                    )
+                else:
+                    logging.warning(
+                        "SyncCasting received without project context"
+                    )
+            elif entity_dict["type"] != "Task":
+                await sync_folder(
                     addon,
                     user,
                     project,
+                    folders,
                     entity_dict,
-                    settings,
                 )
             else:
-                logging.warning("SyncCasting received without project context")
-        elif entity_dict["type"] != "Task":
-            await sync_folder(
-                addon,
-                user,
-                project,
-                folders,
-                entity_dict,
-            )
-        else:
-            await sync_task(
-                addon,
-                user,
-                project,
-                tasks,
-                folders,
-                entity_dict,
-                payload.mock,
-                status_cache=status_cache,
+                await sync_task(
+                    addon,
+                    user,
+                    project,
+                    tasks,
+                    folders,
+                    entity_dict,
+                    payload.mock,
+                    status_cache=status_cache,
+                )
+        except Exception as e:
+            # One invalid entity must not stop the sync of the others.
+            failed.append(entity_dict["id"])
+            # Persons have a full_name, SyncCasting entities have no name.
+            name = entity_dict.get("name") or entity_dict.get("full_name")
+            logging.error(
+                f"Cannot sync {entity_dict['type']} {name!r}"
+                f" ({entity_dict['id']}): {e!r}"
             )
 
     logging.info(
-        f"Synced {len(payload.entities)}"
+        f"Synced {len(payload.entities) - len(failed)}"
+        f" of {len(payload.entities)}"
         f" entities in {time.time() - start_time}s"
     )
 
     # pass back the map of kitsu to ayon ids
-    return {"folders": folders, "tasks": tasks, "users": users}
+    return {
+        "folders": folders,
+        "tasks": tasks,
+        "users": users,
+        "failed": failed,
+    }
 
 
 async def remove_entities(
