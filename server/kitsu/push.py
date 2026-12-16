@@ -963,8 +963,8 @@ async def remove_entities(
                 )
                 continue
             await delete_project(user, target_project, entity_dict)
-            # A repeated Project entry must reload instead of using
-            # an entity that may have just been deleted.
+            # Clear the cached project so a duplicate Project entry in this
+            # request can look it up again and skip it if it was deleted.
             project = None
         elif entity_dict["type"] == "Person":
             target_user = await get_user_by_kitsu_id(entity_dict["id"])
