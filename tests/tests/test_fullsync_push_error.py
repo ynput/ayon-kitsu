@@ -54,9 +54,24 @@ def test_raise_for_push_error_raises_on_error_status_code():
 
 def test_project_full_sync_raises_when_push_fails(monkeypatch):
     """project_full_sync fails loudly when AYON /push returns an HTTP error."""
+    monkeypatch.setattr(
+        gazu.project,
+        "get_project",
+        lambda _pid: {"id": _pid, "project_status_id": "open-id"},
+    )
+    monkeypatch.setattr(
+        gazu.project,
+        "get_project_status_by_name",
+        lambda _name: {"id": "open-id"},
+    )
     monkeypatch.setattr(fullsync, "get_asset_types", lambda _pid: {})
     monkeypatch.setattr(fullsync, "get_statuses", lambda: {})
-    monkeypatch.setattr(fullsync, "get_task_types", lambda _pid: {})
+    monkeypatch.setattr(fullsync, "get_task_types", lambda *_a, **_k: {})
+    monkeypatch.setattr(
+        fullsync,
+        "get_project_entity",
+        lambda _pid: {"id": _pid, "type": "Project", "task_types": []},
+    )
     monkeypatch.setattr(fullsync, "get_persons_to_update", lambda _ep: [])
     monkeypatch.setattr(fullsync, "get_assets", lambda _pid, _at: [])
     monkeypatch.setattr(fullsync, "get_tasks", lambda *_a, **_k: [])
@@ -71,6 +86,9 @@ def test_project_full_sync_raises_when_push_fails(monkeypatch):
     monkeypatch.setattr(gazu.edit, "all_edits_for_project", lambda _pid: [])
     monkeypatch.setattr(
         gazu.concept, "all_concepts_for_project", lambda _pid: []
+    )
+    monkeypatch.setattr(
+        ayon_api, "get_base_url", lambda: "http://ayon.local"
     )
     monkeypatch.setattr(
         ayon_api,
@@ -108,9 +126,24 @@ def test_project_full_sync_moves_existing_assets_before_push(monkeypatch):
         }
     ]
 
+    monkeypatch.setattr(
+        gazu.project,
+        "get_project",
+        lambda _pid: {"id": _pid, "project_status_id": "open-id"},
+    )
+    monkeypatch.setattr(
+        gazu.project,
+        "get_project_status_by_name",
+        lambda _name: {"id": "open-id"},
+    )
     monkeypatch.setattr(fullsync, "get_asset_types", lambda _pid: {})
     monkeypatch.setattr(fullsync, "get_statuses", lambda: {})
-    monkeypatch.setattr(fullsync, "get_task_types", lambda _pid: {})
+    monkeypatch.setattr(fullsync, "get_task_types", lambda *_a, **_k: {})
+    monkeypatch.setattr(
+        fullsync,
+        "get_project_entity",
+        lambda _pid: {"id": _pid, "type": "Project", "task_types": []},
+    )
     monkeypatch.setattr(fullsync, "get_persons_to_update", lambda _ep: [])
     monkeypatch.setattr(
         fullsync, "get_assets", lambda _pid, _at: list(sample_assets)
