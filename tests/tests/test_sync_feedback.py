@@ -1131,6 +1131,7 @@ def test_processor_init_validates_credentials_before_loading_pairings(
     call_order = []
 
     monkeypatch.setattr(ayon_api, "init_service", lambda: None)
+    monkeypatch.setattr(ayon_api, "set_timeout", lambda _t: None)
     monkeypatch.setattr(ayon_api, "get_service_addon_name", lambda: "kitsu")
     monkeypatch.setattr(
         ayon_api, "get_service_addon_version", lambda: "1.2.9"
@@ -1171,6 +1172,7 @@ def test_processor_init_reports_pairing_load_failure_after_login(monkeypatch):
     client = _RecordingAyonClient()
 
     monkeypatch.setattr(ayon_api, "init_service", lambda: None)
+    monkeypatch.setattr(ayon_api, "set_timeout", lambda _t: None)
     monkeypatch.setattr(ayon_api, "get_service_addon_name", lambda: "kitsu")
     monkeypatch.setattr(
         ayon_api, "get_service_addon_version", lambda: "1.2.9"
