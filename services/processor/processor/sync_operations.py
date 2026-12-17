@@ -1,6 +1,5 @@
 """Build AYON sync operations from Kitsu entities for the processor."""
 
-import re
 from typing import Any, Optional
 
 import ayon_api
@@ -13,8 +12,11 @@ from ayon_api.operations import (
 from nxtools import logging
 
 from .utils import (
+    _remove_accents,
     calculate_end_frame,
     create_name_and_label,
+    create_short_name,
+    is_valid_name_and_label,
     parse_attrib,
 )
 
@@ -32,14 +34,6 @@ CONSTANT_KITSU_MODELS: dict[str, dict[str, str]] = {
         "icon": "image",
     },
 }
-
-# AYON folder/task name and label patterns. Mirrors the AYON server
-# FolderPostModel/TaskPostModel schema; duplicated here because the processor
-# is deployed separately from the addon server.
-ENTITY_NAME_REGEX = re.compile(
-    r"^[a-zA-Z0-9_]([a-zA-Z0-9_\.\-]*[a-zA-Z0-9_])?$"
-)
-ENTITY_LABEL_REGEX = re.compile(r"^[^';]*$")
 
 
 def get_existing_ayon_entities(
@@ -91,14 +85,20 @@ def get_existing_ayon_entities(
 
 
 def ensure_project_types(
-    project_name: str, kitsu_project_id: str, settings: dict[str, Any]
+    project_name: str,
+    kitsu_project_id: str,
+    settings: dict[str, Any],
+    present_types: set[str],
 ) -> None:
     """Ensure the AYON project has the folder types, task types and statuses.
+
+    Only folder types for entities present in this sync are added.
 
     Args:
         project_name: The AYON project to update.
         kitsu_project_id: The Kitsu project whose types are read.
         settings: Addon settings used to resolve short names, icons and states.
+        present_types: Kitsu folder types present in the current sync.
     """
     project = ayon_api.get_project(
         project_name, fields={"folderTypes", "taskTypes", "statuses"}
@@ -113,12 +113,12 @@ def ensure_project_types(
         for info in sync_info["default_status_info"]
     }
 
-    # Add the Kitsu entity types as folder types when missing.
+    # Add the Kitsu entity types that occur in this sync as folder types.
     folder_type_names = {ft["name"] for ft in project["folderTypes"]}
-    folder_types = [
+    new_folder_types = [
         {"name": name} | CONSTANT_KITSU_MODELS.get(name, {})
         for name in ("Asset", "Shot", "Sequence", "Episode", "Edit", "Concept")
-        if name not in folder_type_names
+        if name in present_types and name not in folder_type_names
     ]
 
     # Add the task types used by the Kitsu project.
@@ -127,15 +127,18 @@ def ensure_project_types(
     for kitsu_type in gazu.task.all_task_types_for_project(kitsu_project_id):
         if kitsu_type["name"] in task_type_names:
             continue
-        info = task_info_by_name.get(kitsu_type["name"].lower(), {})
+        if info := task_info_by_name.get(kitsu_type["name"].lower()):
+            short_name = info["short_name"]
+            icon = info["icon"]
+        else:
+            short_name = kitsu_type["short_name"] or create_short_name(
+                _remove_accents(kitsu_type["name"].lower())
+            )
+            icon = "task_alt"
         task_types.append({
             "name": kitsu_type["name"],
-            "shortName": (
-                info.get("short_name")
-                or kitsu_type["short_name"]
-                or kitsu_type["name"][:4]
-            ),
-            "icon": info.get("icon", "task_alt"),
+            "shortName": short_name,
+            "icon": icon,
         })
 
     # Add the task statuses used by the Kitsu project.
@@ -147,19 +150,17 @@ def ensure_project_types(
         info = status_info_by_short.get(kitsu_status["short_name"], {})
         statuses.append({
             "name": kitsu_status["name"],
-            "shortName": (
-                kitsu_status["short_name"] or kitsu_status["name"][:4]
-            ),
+            "shortName": kitsu_status["short_name"],
             "color": kitsu_status["color"],
             "state": info.get("state", "in_progress"),
             "icon": info.get("icon", "task_alt"),
         })
 
-    if not (folder_types or task_types or statuses):
+    if not (new_folder_types or task_types or statuses):
         return
     ayon_api.update_project(
         project_name,
-        folder_types=project["folderTypes"] + folder_types,
+        folder_types=project["folderTypes"] + new_folder_types,
         task_types=project["taskTypes"] + task_types,
         statuses=project["statuses"] + statuses,
     )
@@ -171,6 +172,7 @@ def get_folder_root(
     folders_by_kitsu_id: dict[str, dict],
     name: str,
     kitsu_id: str,
+    project_attrib: dict[str, Any],
 ) -> dict:
     """Return the root folder for a Kitsu type, creating it if needed.
 
@@ -180,12 +182,14 @@ def get_folder_root(
         folders_by_kitsu_id: Existing and pending folders keyed by kitsuId.
         name: The root folder name.
         kitsu_id: The kitsuId marker stored on the root folder.
+        project_attrib: Project attributes roots inherit (e.g. frameStart).
 
     Returns:
         The root folder dict.
     """
     # Reuse an existing root, otherwise create it as the first operation.
     if root := folders_by_kitsu_id.get(kitsu_id):
+        root.setdefault("attrib", project_attrib)
         return root
 
     name_label = create_name_and_label(name)
@@ -203,7 +207,7 @@ def get_folder_root(
         "label": name_label["label"],
         "parentId": None,
         "folderType": None,
-        "attrib": {},
+        "attrib": project_attrib,
         "data": {"kitsuId": kitsu_id},
     }
     folders_by_kitsu_id[kitsu_id] = root
@@ -215,6 +219,7 @@ def get_folder_parent(
     project_name: str,
     folders_by_kitsu_id: dict[str, dict],
     entity: dict[str, Any],
+    project_attrib: dict[str, Any],
 ) -> Optional[dict]:
     """Resolve the AYON parent folder of a Kitsu entity.
 
@@ -225,6 +230,7 @@ def get_folder_parent(
         project_name: The AYON project.
         folders_by_kitsu_id: Existing and pending folders keyed by kitsuId.
         entity: The Kitsu entity to resolve the parent of.
+        project_attrib: Project attributes roots inherit (e.g. frameStart).
 
     Returns:
         The parent folder dict, or None when the parent is unknown.
@@ -233,25 +239,33 @@ def get_folder_parent(
     if entity["type"] == "Asset":
         entity_type_id = entity["entity_type_id"]
         if parent := folders_by_kitsu_id.get(entity_type_id):
+            parent.setdefault("attrib", project_attrib)
             return parent
 
         name_label = create_name_and_label(entity["asset_type_name"])
-        if not (
-            ENTITY_NAME_REGEX.fullmatch(name_label["name"])
-            and ENTITY_LABEL_REGEX.fullmatch(name_label["label"])
-        ):
-            # No valid type folder can be named: place the asset under Assets.
+        if not is_valid_name_and_label(name_label):
+            # Invalid asset-type name: place the asset under Assets.
             logging.warning(
                 f"Asset type name {entity['asset_type_name']!r} is not a"
                 f" valid AYON name/label for asset {entity['name']}"
                 f" ({entity_type_id}); placing directly under Assets."
             )
             return get_folder_root(
-                session, project_name, folders_by_kitsu_id, "Assets", "asset"
+                session,
+                project_name,
+                folders_by_kitsu_id,
+                "Assets",
+                "asset",
+                project_attrib,
             )
 
         assets_root = get_folder_root(
-            session, project_name, folders_by_kitsu_id, "Assets", "asset"
+            session,
+            project_name,
+            folders_by_kitsu_id,
+            "Assets",
+            "asset",
+            project_attrib,
         )
         folder_id = create_entity_id()
         session.create_folder(
@@ -268,7 +282,7 @@ def get_folder_parent(
             "label": name_label["label"],
             "parentId": assets_root["id"],
             "folderType": None,
-            "attrib": {},
+            "attrib": project_attrib,
             "data": {"kitsuId": entity_type_id},
         }
         folders_by_kitsu_id[entity_type_id] = parent
@@ -282,6 +296,7 @@ def get_folder_parent(
             folders_by_kitsu_id,
             f"{entity['type']}s",
             entity["type"].lower(),
+            project_attrib,
         )
 
     # Otherwise reuse the already-known parent entity.
@@ -299,6 +314,7 @@ def add_folder_operation(
     project_name: str,
     folders_by_kitsu_id: dict[str, dict],
     entity: dict[str, Any],
+    project_attrib: dict[str, Any],
 ) -> None:
     """Add a create or update folder operation for a Kitsu entity.
 
@@ -307,12 +323,10 @@ def add_folder_operation(
         project_name: The AYON project.
         folders_by_kitsu_id: Existing and pending folders keyed by kitsuId.
         entity: The Kitsu entity to sync.
+        project_attrib: Project attributes roots inherit (e.g. frameStart).
     """
     name_label = create_name_and_label(entity["name"])
-    if not (
-        ENTITY_NAME_REGEX.fullmatch(name_label["name"])
-        and ENTITY_LABEL_REGEX.fullmatch(name_label["label"])
-    ):
+    if not is_valid_name_and_label(name_label):
         logging.warning(
             f"Skipping {entity['type']} {entity['name']!r} ({entity['id']}):"
             " name is not a valid AYON name/label."
@@ -330,7 +344,6 @@ def add_folder_operation(
             {
                 "name": name_label["name"],
                 "label": name_label["label"],
-                "folderType": entity["type"],
                 "attrib": parse_attrib(data),
             },
             "folder",
@@ -343,7 +356,7 @@ def add_folder_operation(
 
     # New folder: resolve/create its parent, then add the create operation.
     if not (parent := get_folder_parent(
-        session, project_name, folders_by_kitsu_id, entity
+        session, project_name, folders_by_kitsu_id, entity, project_attrib
     )):
         return
 
@@ -366,7 +379,7 @@ def add_folder_operation(
         "label": name_label["label"],
         "parentId": parent["id"],
         "folderType": entity["type"],
-        "attrib": attrib,
+        "attrib": {**parent["attrib"], **attrib},
         "data": {"kitsuId": entity["id"]},
     }
 
@@ -395,10 +408,7 @@ def add_task_operation(
         return
 
     name_label = create_name_and_label(entity["name"])
-    if not (
-        ENTITY_NAME_REGEX.fullmatch(name_label["name"])
-        and ENTITY_LABEL_REGEX.fullmatch(name_label["label"])
-    ):
+    if not is_valid_name_and_label(name_label):
         logging.warning(
             f"Skipping task {entity['name']!r} ({entity['id']}): name is not"
             " a valid AYON name/label."

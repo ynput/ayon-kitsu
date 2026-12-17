@@ -268,6 +268,7 @@ def test_full_sync(
                 {"name": "Compositing"},
             ],
             "statuses": [{"name": "Todo"}, {"name": "Approved"}],
+            "attrib": {},
         },
     )
     update_project = mocker.patch.object(ayon_api, "update_project")

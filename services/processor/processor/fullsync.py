@@ -232,16 +232,28 @@ def project_full_sync(
         concepts = []
 
     # Ensure the project anatomy knows the Kitsu types before writing.
-    ensure_project_types(project_name, kitsu_project_id, parent.settings)
+    folder_entities = episodes + seqs + shots + assets + concepts + edits
+    present_types = {entity["type"] for entity in folder_entities}
+    ensure_project_types(
+        project_name, kitsu_project_id, parent.settings, present_types
+    )
+
+    project_attrib = ayon_api.get_project(
+        project_name, fields={"attrib"}
+    )["attrib"]
 
     # Build one ordered operations batch and send it in the background.
     folders_by_kitsu_id, tasks_by_kitsu_id = get_existing_ayon_entities(
         project_name
     )
     session = OperationsSession()
-    for entity in episodes + seqs + shots + assets + concepts + edits:
+    for entity in folder_entities:
         add_folder_operation(
-            session, project_name, folders_by_kitsu_id, entity
+            session,
+            project_name,
+            folders_by_kitsu_id,
+            entity,
+            project_attrib,
         )
     for entity in tasks:
         add_task_operation(
