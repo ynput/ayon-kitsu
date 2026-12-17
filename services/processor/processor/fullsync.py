@@ -237,7 +237,7 @@ def project_full_sync(
         entities=entities,
     )
 
-          # Re-parent assets whose type changed while the processor was offline
+    # Re-parent assets whose type changed while the processor was offline
     if parent.settings.get("sync_settings", {}).get(
         "reparent_existing_assets", True
     ):
