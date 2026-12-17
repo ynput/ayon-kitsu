@@ -6,9 +6,10 @@ from typing import TYPE_CHECKING, Any, Literal, get_args
 import httpx
 from nxtools import logging
 
+from api.projects.projects import delete_project as delete_ayon_project
 from ayon_server.auth.session import Session
 from ayon_server.entities import FolderEntity, ProjectEntity, UserEntity
-from ayon_server.exceptions import AyonException
+from ayon_server.exceptions import AyonException, NotFoundException
 from ayon_server.helpers.deploy_project import anatomy_to_project_data
 from ayon_server.lib.postgres import Postgres
 from ayon_server.settings.anatomy.statuses import Status
@@ -327,27 +328,44 @@ async def sync_project(
         return
 
     await addon.ensure_kitsu(mock)
-    anatomy = await get_kitsu_project_anatomy(addon, entity_id, project)
+    anatomy = await get_kitsu_project_anatomy(
+        addon,
+        entity_id,
+        project,
+        task_type_order=entity_dict.get("task_types"),
+    )
     anatomy_data = anatomy_to_project_data(anatomy)
+    anatomy_data["task_types"] = await retain_in_use_task_types(
+        project, anatomy_data["task_types"]
+    )
 
     await update_project(project.name, **anatomy_data)
 
 
 async def delete_project(
-    addon: "KitsuAddon",
     user: "UserEntity",
     project: "ProjectEntity",
     entity_dict: "EntityDict",
 ):
-    logging.info("delete_project")
-    session = await Session.create(user)
-    headers = {"Authorization": f"Bearer {session.token}"}
-    # Check if group already exists
-    async with httpx.AsyncClient() as client:
-        await client.delete(
-            f"{entity_dict['ayon_server_url']}/api/projects/{project.name}",
-            headers=headers,
+    """Delete a paired AYON project using the backend's deletion workflow.
+
+    Args:
+        user: User requesting the deletion.
+        project: AYON project to delete.
+        entity_dict: Removal event containing the deleted Kitsu project ID.
+    """
+    (deleted_kitsu_id,) = required_values(entity_dict, ["id"])
+    paired_kitsu_id = project.data.get("kitsuProjectId")
+    if paired_kitsu_id != deleted_kitsu_id:
+        logging.warning(
+            f"Skipping project deletion: {project.name} is not paired"
+            f" with Kitsu project {deleted_kitsu_id}"
         )
+        return
+
+    # Reuse the DELETE endpoint's cleanup without making an HTTP request.
+    await delete_ayon_project(user=user, project_name=project.name)
+    logging.info(f"Deleted project '{project.name}'")
 
 
 async def sync_folder(
@@ -458,6 +476,29 @@ async def sync_folder(
                 f"Updating {entity_dict['type']} '{entity_dict['name']}'"
             )
             existing_folders[entity_dict["id"]] = target_folder.id
+
+
+async def retain_in_use_task_types(
+    project: "ProjectEntity",
+    task_types: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Keep task types still used by AYON tasks but no longer listed in Kitsu.
+
+    Removing a task type referenced by existing tasks makes AYON reject the
+    project update.
+    """
+    used_names = {
+        row["task_type"]
+        for row in await Postgres.fetch(
+            f"SELECT DISTINCT task_type FROM project_{project.name}.tasks"
+        )
+    }
+    new_names = {task_type["name"] for task_type in task_types}
+    return task_types + [
+        task_type
+        for task_type in project.task_types
+        if task_type["name"] in used_names - new_names
+    ]
 
 
 async def ensure_task_type(
@@ -844,6 +885,7 @@ async def push_entities(
     tasks = {}
     users = {}
     status_cache = TaskStatusCache()
+    failed = []
 
     settings = await addon.get_studio_settings()
     for entity_dict in payload.entities:
@@ -857,61 +899,79 @@ async def push_entities(
             )
             continue
 
-        if entity_dict["type"] == "Project":
-            await sync_project(
-                addon, user, project, entity_dict, payload.mock
-            )
-        elif entity_dict["type"] == "Person":
-            if settings.sync_settings.sync_users.enabled:
-                await create_access_group(
-                    addon,
-                    user,
-                    entity_dict,
+        try:
+            if entity_dict["type"] == "Project":
+                await sync_project(
+                    addon, user, project, entity_dict, payload.mock
                 )
-                await sync_person(
-                    addon,
-                    user,
-                    users,
-                    entity_dict,
-                )
-        elif entity_dict["type"] == "SyncCasting":
-            if project:
-                await sync_casting(
+            elif entity_dict["type"] == "Person":
+                if settings.sync_settings.sync_users.enabled:
+                    await create_access_group(
+                        addon,
+                        user,
+                        entity_dict,
+                    )
+                    await sync_person(
+                        addon,
+                        user,
+                        users,
+                        entity_dict,
+                    )
+            elif entity_dict["type"] == "SyncCasting":
+                if project:
+                    await sync_casting(
+                        addon,
+                        user,
+                        project,
+                        entity_dict,
+                        settings,
+                    )
+                else:
+                    logging.warning(
+                        "SyncCasting received without project context"
+                    )
+            elif entity_dict["type"] != "Task":
+                await sync_folder(
                     addon,
                     user,
                     project,
+                    folders,
                     entity_dict,
-                    settings,
                 )
             else:
-                logging.warning("SyncCasting received without project context")
-        elif entity_dict["type"] != "Task":
-            await sync_folder(
-                addon,
-                user,
-                project,
-                folders,
-                entity_dict,
-            )
-        else:
-            await sync_task(
-                addon,
-                user,
-                project,
-                tasks,
-                folders,
-                entity_dict,
-                payload.mock,
-                status_cache=status_cache,
+                await sync_task(
+                    addon,
+                    user,
+                    project,
+                    tasks,
+                    folders,
+                    entity_dict,
+                    payload.mock,
+                    status_cache=status_cache,
+                )
+        except Exception as e:
+            # One invalid entity must not stop the sync of the others.
+            failed.append(entity_dict["id"])
+            # Persons have a full_name, SyncCasting entities have no name.
+            name = entity_dict.get("name") or entity_dict.get("full_name")
+            logging.error(
+                f"Cannot sync {entity_dict['type']} {name!r}"
+                f" ({entity_dict['id']}): {e!r}"
             )
 
     logging.info(
-        f"Synced {len(payload.entities)}"
+        f"Synced {len(payload.entities) - len(failed)}"
+        f" of {len(payload.entities)}"
         f" entities in {time.time() - start_time}s"
     )
 
     # pass back the map of kitsu to ayon ids
-    return {"folders": folders, "tasks": tasks, "users": users}
+    return {
+        "folders": folders,
+        "tasks": tasks,
+        "users": users,
+        "failed": failed,
+    }
 
 
 async def remove_entities(
@@ -943,13 +1003,19 @@ async def remove_entities(
             continue
 
         if entity_dict["type"] == "Project":
-            if settings.delete_ayon_projects.enabled:
-                await update_project(
-                    addon,
-                    user,
-                    await get_project(),
-                    entity_dict,
+            if not settings.sync_settings.delete_projects:
+                continue
+            try:
+                target_project = await get_project()
+            except NotFoundException:
+                logging.info(
+                    f"Project '{payload.project_name}' already removed"
                 )
+                continue
+            await delete_project(user, target_project, entity_dict)
+            # Clear the cached project so a duplicate Project entry in this
+            # request can look it up again and skip it if it was deleted.
+            project = None
         elif entity_dict["type"] == "Person":
             target_user = await get_user_by_kitsu_id(entity_dict["id"])
             if not target_user:
@@ -990,7 +1056,7 @@ async def remove_entities(
             folders[entity_dict["id"]] = folder.id
 
     logging.info(
-        f"Deleted {len(payload.entities)} entities"
+        f"Processed {len(payload.entities)} entity removal requests"
         f" in {time.time() - start_time}s"
     )
 

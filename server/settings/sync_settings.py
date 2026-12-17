@@ -42,8 +42,9 @@ class SyncUsers(BaseSettingsModel):
     """
 
     enabled: bool = SettingsField(True)
-    default_password: str = SettingsField(title="Default Password")
+    default_password: str = SettingsField("", title="Default Password")
     access_group: str = SettingsField(
+        "",
         title="Access Group",
         description=(
             "AYON access group given to synced users. It is created when it"
@@ -130,7 +131,7 @@ class SyncSettings(BaseSettingsModel):
         scope=["studio"],
     )
 
-    delete_projects: bool = SettingsField(title="Delete projects")
+    delete_projects: bool = SettingsField(False, title="Delete projects")
     sync_users: SyncUsers = SettingsField(
         default_factory=SyncUsers,
         title="Sync users",
