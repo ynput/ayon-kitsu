@@ -334,7 +334,7 @@ def test_full_sync(
     assert len(task_ops) == 2
 
     kitsu_ids = {op["data"]["data"]["kitsuId"] for op in folder_ops}
-    assert {"episodes", "concepts", "edits", "asset"} <= kitsu_ids
+    assert {"episode", "concept", "edit", "asset"} <= kitsu_ids
     assert {"episode-id-1", "sequence-id-1", "shot-id-1"} <= kitsu_ids
 
     # persons and the project entity go through the /push endpoint

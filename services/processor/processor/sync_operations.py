@@ -51,6 +51,7 @@ def get_existing_ayon_entities(
         kitsu_id: folder
         for folder in ayon_api.get_folders(
             project_name,
+            active=None,
             fields={
                 "id",
                 "name",
@@ -59,7 +60,6 @@ def get_existing_ayon_entities(
                 "folderType",
                 "attrib",
                 "data",
-                "status",
             },
         )
         if (kitsu_id := folder["data"].get("kitsuId"))
@@ -68,6 +68,7 @@ def get_existing_ayon_entities(
         kitsu_id: task
         for task in ayon_api.get_tasks(
             project_name,
+            active=None,
             fields={
                 "id",
                 "name",

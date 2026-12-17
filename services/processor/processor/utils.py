@@ -5,7 +5,6 @@ import re
 import unicodedata
 from typing import Any, Iterable, Optional
 
-
 import ayon_api
 import gazu
 from nxtools import logging, slugify
