@@ -57,6 +57,7 @@ def get_existing_ayon_entities(
         kitsu_id: folder
         for folder in ayon_api.get_folders(
             project_name,
+            active=None,
             fields={
                 "id",
                 "name",
