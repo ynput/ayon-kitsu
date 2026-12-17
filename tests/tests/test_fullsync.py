@@ -1,6 +1,7 @@
 from pprint import pprint
 
 import ayon_api
+import pytest
 from nxtools import logging
 from processor import fullsync
 
@@ -139,7 +140,18 @@ def test_get_tasks_ignores_unknown_assignees(gazu, monkeypatch):
     assert res[0]["assignees"] == ["user.one"]
 
 
-def test_full_sync(gazu, processor, monkeypatch, mocker):
+@pytest.mark.parametrize(
+    "settings, should_reparent",
+    [
+        ({"sync_settings": {"reparent_existing_assets": True}}, True),
+        ({"sync_settings": {"reparent_existing_assets": False}}, False),
+        ({"sync_settings": {}}, True),
+        ({}, True),
+    ],
+)
+def test_full_sync(
+    gazu, processor, monkeypatch, mocker, settings, should_reparent
+):
     # mock all kitsu data coming from gazu
     monkeypatch.setattr(
         gazu.task,
@@ -192,8 +204,9 @@ def test_full_sync(gazu, processor, monkeypatch, mocker):
         lambda entrypoint: mock_data.all_persons,
     )
     monkeypatch.setattr(fullsync, "get_ayon_users_by_email", lambda: {})
-    monkeypatch.setattr(
-        fullsync, "move_folders_by_asset_type", lambda *args: None
+        reparent_mock = mocker.patch.object(
+        fullsync, "move_folders_by_asset_type"
+    )
     )
     monkeypatch.setattr(
         gazu.person,
@@ -216,7 +229,7 @@ def test_full_sync(gazu, processor, monkeypatch, mocker):
     api_patch = mocker.patch.object(ayon_api, "post")
 
     processor.entrypoint = "/addons/kitsu/9.9.9"
-    processor.settings = {}
+    processor.settings = settings
     res = fullsync.project_full_sync(processor, PROJECT_ID, "AYON_Project")
 
     # assert logging
@@ -236,3 +249,10 @@ def test_full_sync(gazu, processor, monkeypatch, mocker):
     assert args[0] == "/addons/kitsu/9.9.9/push"
     assert kwargs["project_name"] == "AYON_Project"
     assert len(kwargs["entities"]) == 19
+
+    # Assert asset reparenting respects the sync setting.
+    if should_reparent:
+        reparent_mock.assert_called_once()
+        assert reparent_mock.call_args.args[0] == "AYON_Project"
+    else:
+        reparent_mock.assert_not_called()
