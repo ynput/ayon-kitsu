@@ -251,6 +251,7 @@ def access_group(api, kitsu_url):
         settings["sync_settings"]["sync_users"]["access_group"] = value
         res = api.post(f"{kitsu_url}/settings", **settings)
 
+
 @pytest.fixture()
 def offline_processor(monkeypatch):
     """Processor fixture for tests without a running AYON server."""
