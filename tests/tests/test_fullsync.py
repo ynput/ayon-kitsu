@@ -204,9 +204,8 @@ def test_full_sync(
         lambda entrypoint: mock_data.all_persons,
     )
     monkeypatch.setattr(fullsync, "get_ayon_users_by_email", lambda: {})
-        reparent_mock = mocker.patch.object(
+    reparent_mock = mocker.patch.object(
         fullsync, "move_folders_by_asset_type"
-    )
     )
     monkeypatch.setattr(
         gazu.person,
