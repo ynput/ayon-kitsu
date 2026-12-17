@@ -7,6 +7,7 @@ from processor import fullsync
 
 from . import mock_data
 from .fixtures import PROJECT_ID, PROJECT_NAME, api, gazu, kitsu_url, processor
+from .fixtures import offline_processor
 
 """ tests for services/processor/fullsync.py
 
@@ -150,8 +151,9 @@ def test_get_tasks_ignores_unknown_assignees(gazu, monkeypatch):
     ],
 )
 def test_full_sync(
-    gazu, processor, monkeypatch, mocker, settings, should_reparent
+    gazu, offline_processor, monkeypatch, mocker, settings, should_reparent
 ):
+    processor = offline_processor
     # mock all kitsu data coming from gazu
     monkeypatch.setattr(
         gazu.task,
