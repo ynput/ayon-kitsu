@@ -251,3 +251,23 @@ def access_group(api, kitsu_url):
         settings["sync_settings"]["sync_users"]["access_group"] = value
         res = api.post(f"{kitsu_url}/settings", **settings)
 
+
+@pytest.fixture()
+def offline_processor(monkeypatch):
+    """Processor fixture for tests without a running AYON server."""
+
+    class MockProcessor:
+        entrypoint = "/addons/kitsu/9.9.9"
+        settings = {}
+
+        def get_paired_ayon_project(self, kitsu_project_id):
+            return PROJECT_NAME
+
+    monkeypatch.setattr(
+        _ayon_api,
+        "get_base_url",
+        lambda: "http://localhost:5000",
+    )
+
+    return MockProcessor()
+
