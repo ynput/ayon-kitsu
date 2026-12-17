@@ -15,6 +15,7 @@ from .fixtures import (
     kitsu_url,
     processor,
     users_enabled,
+    offline_processor,
 )
 
 """ tests for services/processor/update_from_kitsu.py
@@ -374,9 +375,10 @@ def test_delete_person_removes_user_without_paired_project(
     ],
 )
 def test_asset_update_reparent_setting(
-    processor, monkeypatch, mocker, settings, should_reparent
+    offline_processor, monkeypatch, mocker, settings, should_reparent
 ):
     """Asset sync should respect the reparent existing assets setting."""
+    processor = offline_processor
     asset = {
         **mock_data.all_assets_for_project[0],
         "name": "My Updated Asset Name",
