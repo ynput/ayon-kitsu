@@ -270,7 +270,10 @@ def project_full_sync(
     )
 
     # Re-parent assets whose type changed while the processor was offline
-    move_folders_by_asset_type(project_name, assets)
+    if parent.settings.get("sync_settings", {}).get(
+        "reparent_existing_assets", True
+    ):
+        move_folders_by_asset_type(project_name, assets)
 
     logging.info(
         f"Full Sync for project {project_name}"

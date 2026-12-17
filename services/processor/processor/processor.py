@@ -71,6 +71,10 @@ class KitsuProcessor:
             print("KitsuProcessor failed to connect to Ayon")
             sys.exit(1)
 
+        ayon_api.set_timeout(
+            float(os.environ.get("AYON_SERVER_TIMEOUT") or 60)
+        )
+
         #
         # Load settings and stuff...
         #

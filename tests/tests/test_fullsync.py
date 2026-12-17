@@ -1,11 +1,13 @@
 from pprint import pprint
 
 import ayon_api
+import pytest
 from nxtools import logging
 from processor import fullsync
 
 from . import mock_data
-from .fixtures import PROJECT_ID, PROJECT_NAME, api, gazu, kitsu_url, processor
+from .fixtures import PROJECT_ID, PROJECT_NAME, api, gazu, kitsu_url
+from .fixtures import offline_processor
 
 """ tests for services/processor/fullsync.py
 
@@ -139,7 +141,23 @@ def test_get_tasks_ignores_unknown_assignees(gazu, monkeypatch):
     assert res[0]["assignees"] == ["user.one"]
 
 
-def test_full_sync(gazu, processor, monkeypatch, mocker):
+@pytest.mark.parametrize(
+    "reparent_value, should_reparent",
+    [
+        (True, True),
+        (False, False),
+        (None, True),  # setting absent -> defaults to True
+    ],
+)
+def test_full_sync(
+    gazu,
+    offline_processor,
+    monkeypatch,
+    mocker,
+    reparent_value,
+    should_reparent,
+):
+    processor = offline_processor
     # mock all kitsu data coming from gazu
     monkeypatch.setattr(
         gazu.task,
@@ -192,8 +210,8 @@ def test_full_sync(gazu, processor, monkeypatch, mocker):
         lambda entrypoint: mock_data.all_persons,
     )
     monkeypatch.setattr(fullsync, "get_ayon_users_by_email", lambda: {})
-    monkeypatch.setattr(
-        fullsync, "move_folders_by_asset_type", lambda *args: None
+    reparent_mock = mocker.patch.object(
+        fullsync, "move_folders_by_asset_type"
     )
     monkeypatch.setattr(
         gazu.person,
@@ -255,13 +273,16 @@ def test_full_sync(gazu, processor, monkeypatch, mocker):
     update_project = mocker.patch.object(ayon_api, "update_project")
     mocker.patch.object(ayon_api, "get_folders", return_value=[])
     mocker.patch.object(ayon_api, "get_tasks", return_value=[])
-    send_ops = mocker.patch.object(
-        ayon_api.get_server_api_connection(),
-        "send_background_batch_operations",
+    connection = mocker.MagicMock()
+    send_ops = connection.send_background_batch_operations
+    mocker.patch.object(
+        ayon_api.operations,
+        "get_server_api_connection",
+        return_value=connection,
     )
 
     processor.entrypoint = "/addons/kitsu/9.9.9"
-    processor.settings = {
+    settings = {
         "sync_settings": {
             "sync_users": {"enabled": True},
             "sync_casting": {"enabled": False},
@@ -271,6 +292,11 @@ def test_full_sync(gazu, processor, monkeypatch, mocker):
             },
         }
     }
+    if reparent_value is not None:
+        settings["sync_settings"]["reparent_existing_assets"] = (
+            reparent_value
+        )
+    processor.settings = settings
     fullsync.project_full_sync(processor, PROJECT_ID, "AYON_Project")
 
     # assert logging
@@ -317,3 +343,10 @@ def test_full_sync(gazu, processor, monkeypatch, mocker):
     pushed = api_patch.call_args.kwargs["entities"]
     assert len(pushed) == 4
     assert any(entity["type"] == "Project" for entity in pushed)
+
+    # Asset reparenting respects the sync setting.
+    if should_reparent:
+        reparent_mock.assert_called_once()
+        assert reparent_mock.call_args.args[0] == "AYON_Project"
+    else:
+        reparent_mock.assert_not_called()

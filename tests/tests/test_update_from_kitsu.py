@@ -15,6 +15,7 @@ from .fixtures import (
     kitsu_url,
     processor,
     users_enabled,
+    offline_processor,
 )
 
 """ tests for services/processor/update_from_kitsu.py
@@ -362,3 +363,67 @@ def test_delete_person_removes_user_without_paired_project(
     with pytest.raises(Exception) as exc_info:
         api.get_user("delete.person")
     assert str(exc_info.value).startswith("404 Client Error: Not Found for url:")
+
+
+@pytest.mark.parametrize(
+    "settings, should_reparent",
+    [
+        ({"sync_settings": {"reparent_existing_assets": True}}, True),
+        ({"sync_settings": {"reparent_existing_assets": False}}, False),
+        ({"sync_settings": {}}, True),
+        ({}, True),
+    ],
+)
+def test_asset_update_reparent_setting(
+    offline_processor, monkeypatch, mocker, settings, should_reparent
+):
+    """Asset sync should respect the reparent existing assets setting."""
+    processor = offline_processor
+    asset = {
+        **mock_data.all_assets_for_project[0],
+        "name": "My Updated Asset Name",
+    }
+
+    monkeypatch.setattr(
+        update_from_kitsu.gazu.asset,
+        "get_asset",
+        lambda x: asset,
+    )
+    monkeypatch.setattr(
+        update_from_kitsu.utils,
+        "preprocess_asset",
+        lambda project_id, entity: entity,
+    )
+    monkeypatch.setattr(processor, "settings", settings)
+
+    move_mock = mocker.patch.object(
+        update_from_kitsu.utils,
+        "move_folders_by_asset_type",
+    )
+    post_mock = mocker.patch.object(ayon_api, "post")
+
+    data = {
+        "asset_id": asset["id"],
+        "asset_type": "asset-type-id-1",
+        "project_id": PROJECT_ID,
+    }
+
+    result = update_from_kitsu.create_or_update_asset(
+        processor, data
+    )
+
+    # Asset data must always be synced, regardless of reparenting.
+    post_mock.assert_called_once_with(
+        f"{processor.entrypoint}/push",
+        project_name=PROJECT_NAME,
+        entities=[asset],
+    )
+    assert result is post_mock.return_value
+
+    # Reparenting must respect the configured setting.
+    if should_reparent:
+        move_mock.assert_called_once_with(
+            PROJECT_NAME, [asset]
+        )
+    else:
+        move_mock.assert_not_called()
