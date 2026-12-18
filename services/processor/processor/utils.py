@@ -1,12 +1,144 @@
 """Utils shared between fullsync.py and update_from_kitsu.py."""
 
+import contextlib
 import re
 import unicodedata
-from typing import Iterable, Optional, Any
+from typing import Any, Iterable, Optional
 
 import ayon_api
 import gazu
 from nxtools import logging, slugify
+
+
+def parse_attrib(source: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """Convert a Kitsu entity data dict into AYON folder attributes.
+
+    Args:
+        source: Kitsu entity data with keys like fps, frame_in, frame_out,
+            resolution, description, start_date and end_date.
+
+    Returns:
+        The matching AYON attributes.
+    """
+    result = {}
+    if source is None:
+        return result
+    # Map Kitsu data keys onto AYON attribute names.
+    for key, value in source.items():
+        if value is None:
+            continue
+
+        if key == "fps":
+            with contextlib.suppress(ValueError):
+                result["fps"] = float(value)
+        elif key == "frame_in":
+            with contextlib.suppress(ValueError):
+                result["frameStart"] = int(value)
+        elif key == "frame_out":
+            with contextlib.suppress(ValueError):
+                result["frameEnd"] = int(value)
+        elif key == "resolution" and value:
+            try:
+                result["resolutionWidth"] = int(value.split("x")[0])
+                result["resolutionHeight"] = int(value.split("x")[1])
+            except (IndexError, ValueError):
+                pass
+        elif key == "description":
+            result["description"] = value
+        elif key == "start_date" and value:
+            result["startDate"] = value + "T00:00:00Z"
+        elif key == "end_date" and value:
+            result["endDate"] = value + "T00:00:00Z"
+
+    return result
+
+
+def calculate_end_frame(
+    entity_dict: dict[str, Any], folder: dict[str, Any]
+) -> Optional[int]:
+    """Calculate the end frame of a Kitsu entity.
+
+    Args:
+        entity_dict: Kitsu entity with its data and optional nb_frames.
+        folder: AYON folder dict used as the frameStart fallback.
+
+    Returns:
+        The end frame, or None when it cannot be computed.
+    """
+    data = entity_dict.get("data")
+    if not isinstance(data, dict):
+        return None
+
+    # Prefer an explicit frame_out, else derive it from frame_in + nb_frames.
+    if data.get("frame_out"):
+        return data["frame_out"]
+
+    if entity_dict.get("nb_frames"):
+        frame_start = data.get("frame_in")
+        if frame_start is None:
+            frame_start = (folder.get("attrib") or {}).get("frameStart")
+        if frame_start is not None:
+            return int(frame_start) + int(entity_dict["nb_frames"]) - 1
+    return None
+
+
+def create_name_and_label(kitsu_name: str) -> dict[str, str]:
+    """Build an AYON name and label from a Kitsu name.
+
+    Args:
+        kitsu_name: The raw Kitsu entity name.
+
+    Returns:
+        A dict with the slugified ``name`` and the raw ``label``.
+    """
+    return {"name": slugify(kitsu_name, separator="_"), "label": kitsu_name}
+
+
+# AYON folder/task name and label patterns. Mirrors the AYON server
+# FolderPostModel/TaskPostModel schema; duplicated here because the processor
+# is deployed separately from the addon server.
+ENTITY_NAME_REGEX = re.compile(
+    r"^[a-zA-Z0-9_]([a-zA-Z0-9_\.\-]*[a-zA-Z0-9_])?$"
+)
+ENTITY_LABEL_REGEX = re.compile(r"^[^';]*$")
+
+
+def is_valid_name_and_label(name_label: dict[str, str]) -> bool:
+    """Return whether a name/label pair is valid for an AYON entity.
+
+    Args:
+        name_label: ``{"name": ..., "label": ...}`` as built by
+            :func:`create_name_and_label`.
+
+    Returns:
+        True when both the name and the label match the AYON rules.
+    """
+    return bool(
+        ENTITY_NAME_REGEX.fullmatch(name_label["name"])
+        and ENTITY_LABEL_REGEX.fullmatch(name_label["label"])
+    )
+
+
+def create_short_name(name: str) -> str:
+    """Derive a short name when Kitsu does not provide one.
+
+    Mirrors server/kitsu/addon_helpers.create_short_name.
+
+    Args:
+        name: The accent-free, lowercased task type name.
+
+    Returns:
+        A short name of at most four characters.
+    """
+    code = name.lower()
+    if "_" in code:
+        code = "".join(subword[0] for subword in code.split("_"))[:4]
+    elif len(name) > 4:
+        code = "".join(char for char in code if char not in "aeiou")[:4]
+    last_char = code[-1]
+    if last_char.isdigit():
+        code += last_char
+    return code
 
 
 def get_ayon_folders_by_kitsu_ids(
@@ -30,7 +162,7 @@ def get_ayon_folders_by_kitsu_ids(
         folder_types=folder_types,
         fields={"id", "name", "parentId", "folderType", "data"},
     ):
-        folder_kitsu_id = (folder.get("data") or {}).get("kitsuId")
+        folder_kitsu_id = folder["data"].get("kitsuId")
         if folder_kitsu_id in kitsu_ids:
             result[folder_kitsu_id] = folder
 
@@ -45,43 +177,47 @@ def _ensure_asset_type_folder(
     entity_type_id: str,
     asset_type_name: str,
     folders_by_kitsu_id: dict[str, dict],
-) -> str | None:
+) -> Optional[str]:
     """Return the AYON folder id for an asset type, creating it if needed.
 
     Args:
-        project_name (str): The name of the AYON project.
-        entity_type_id (str): The Kitsu entity type id.
-        asset_type_name (str): The name of the asset type.
-        folders_by_kitsu_id (dict): A dictionary of AYON folders by Kitsu id.
+        project_name: The name of the AYON project.
+        entity_type_id: The Kitsu asset type id.
+        asset_type_name: The raw Kitsu asset type name.
+        folders_by_kitsu_id: Existing and pending folders keyed by kitsuId.
 
     Returns:
-        str: The AYON folder id for the asset type.
+        The folder id, or None when the type name is not a valid AYON name.
     """
-    asset_type_folder = folders_by_kitsu_id.get(entity_type_id)
-    if asset_type_folder:
-        return asset_type_folder["id"]
+    if folder := folders_by_kitsu_id.get(entity_type_id):
+        return folder["id"]
+
+    name_label = create_name_and_label(asset_type_name)
+    if not is_valid_name_and_label(name_label):
+        return None
 
     assets_root = folders_by_kitsu_id.get("asset")
-    if not assets_root:
-        # Create the Assets folder if it doesn't exist
+    if assets_root:
+        assets_root_id = assets_root["id"]
+    else:
+        root_label = create_name_and_label("Assets")
         assets_root_id = ayon_api.create_folder(
             project_name,
-            name="Assets",
+            name=root_label["name"],
+            label=root_label["label"],
             data={"kitsuId": "asset"},
         )
         folders_by_kitsu_id["asset"] = {"id": assets_root_id}
-    else:
-        assets_root_id = assets_root["id"]
 
-    asset_type_folder_id = ayon_api.create_folder(
+    folder_id = ayon_api.create_folder(
         project_name,
-        name=slugify(asset_type_name, separator="_"),
-        label=asset_type_name,
+        name=name_label["name"],
+        label=name_label["label"],
         parent_id=assets_root_id,
         data={"kitsuId": entity_type_id},
     )
-    folders_by_kitsu_id[entity_type_id] = {"id": asset_type_folder_id}
-    return asset_type_folder_id
+    folders_by_kitsu_id[entity_type_id] = {"id": folder_id}
+    return folder_id
 
 
 def move_folders_by_asset_type(

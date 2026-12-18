@@ -6,7 +6,7 @@ from nxtools import logging
 from processor import fullsync
 
 from . import mock_data
-from .fixtures import PROJECT_ID, PROJECT_NAME, api, gazu, kitsu_url, processor
+from .fixtures import PROJECT_ID, PROJECT_NAME, api, gazu, kitsu_url
 from .fixtures import offline_processor
 
 """ tests for services/processor/fullsync.py
@@ -142,16 +142,20 @@ def test_get_tasks_ignores_unknown_assignees(gazu, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "settings, should_reparent",
+    "reparent_value, should_reparent",
     [
-        ({"sync_settings": {"reparent_existing_assets": True}}, True),
-        ({"sync_settings": {"reparent_existing_assets": False}}, False),
-        ({"sync_settings": {}}, True),
-        ({}, True),
+        (True, True),
+        (False, False),
+        (None, True),  # setting absent -> defaults to True
     ],
 )
 def test_full_sync(
-    gazu, offline_processor, monkeypatch, mocker, settings, should_reparent
+    gazu,
+    offline_processor,
+    monkeypatch,
+    mocker,
+    reparent_value,
+    should_reparent,
 ):
     processor = offline_processor
     # mock all kitsu data coming from gazu
@@ -224,14 +228,77 @@ def test_full_sync(
         "all_concepts_for_project",
         lambda x: mock_data.all_concepts_for_project,
     )
+    project = {
+        "id": PROJECT_ID,
+        "type": "Project",
+        "project_status_id": "open",
+        "task_types": ["task-type-id-1", "task-type-id-2"],
+        "task_types_priority": {},
+    }
+    monkeypatch.setattr(gazu.project, "get_project", lambda x: dict(project))
+    monkeypatch.setattr(
+        gazu.project,
+        "get_project_status_by_name",
+        lambda name: {"id": "open"},
+    )
+    monkeypatch.setattr(
+        gazu.project, "all_open_projects", lambda: [dict(project)]
+    )
+    monkeypatch.setattr(
+        gazu.task,
+        "all_task_types",
+        lambda: mock_data.all_task_types_for_project,
+    )
 
     # mocker patches
     log_info = mocker.patch.object(logging, "info")
     api_patch = mocker.patch.object(ayon_api, "post")
+    mocker.patch.object(
+        ayon_api,
+        "get_project",
+        return_value={
+            "folderTypes": [
+                {"name": "Asset"},
+                {"name": "Episode"},
+                {"name": "Sequence"},
+                {"name": "Shot"},
+            ],
+            "taskTypes": [
+                {"name": "Animation"},
+                {"name": "Compositing"},
+            ],
+            "statuses": [{"name": "Todo"}, {"name": "Approved"}],
+            "attrib": {},
+        },
+    )
+    update_project = mocker.patch.object(ayon_api, "update_project")
+    mocker.patch.object(ayon_api, "get_folders", return_value=[])
+    mocker.patch.object(ayon_api, "get_tasks", return_value=[])
+    connection = mocker.MagicMock()
+    send_ops = connection.send_background_batch_operations
+    mocker.patch.object(
+        ayon_api.operations,
+        "get_server_api_connection",
+        return_value=connection,
+    )
 
     processor.entrypoint = "/addons/kitsu/9.9.9"
+    settings = {
+        "sync_settings": {
+            "sync_users": {"enabled": True},
+            "sync_casting": {"enabled": False},
+            "default_sync_info": {
+                "default_task_info": [],
+                "default_status_info": [],
+            },
+        }
+    }
+    if reparent_value is not None:
+        settings["sync_settings"]["reparent_existing_assets"] = (
+            reparent_value
+        )
     processor.settings = settings
-    res = fullsync.project_full_sync(processor, PROJECT_ID, "AYON_Project")
+    fullsync.project_full_sync(processor, PROJECT_ID, "AYON_Project")
 
     # assert logging
     log_calls = log_info.call_args_list
@@ -242,16 +309,43 @@ def test_full_sync(
         "Full Sync for project AYON_Project completed in "
     )
 
-    # assert ayon api call
+    # the missing folder types are added to the project
+    update_project.assert_called_once()
+    assert update_project.call_args.kwargs["folder_types"] == [
+        {"name": "Asset"},
+        {"name": "Episode"},
+        {"name": "Sequence"},
+        {"name": "Shot"},
+        {"name": "Edit", "shortName": "ed", "icon": "cut"},
+        {"name": "Concept", "shortName": "co", "icon": "image"},
+    ]
+
+    # folders and tasks are sent as a single background batch
+    send_ops.assert_called_once()
+    assert send_ops.call_args.args[0] == "AYON_Project"
+    assert send_ops.call_args.kwargs["wait"] is True
+    operations = send_ops.call_args.args[1]
+    assert len(operations) == 22
+    assert {op["type"] for op in operations} == {"create"}
+
+    folder_ops = [op for op in operations if op["entityType"] == "folder"]
+    task_ops = [op for op in operations if op["entityType"] == "task"]
+    assert len(folder_ops) == 20
+    assert len(task_ops) == 2
+
+    kitsu_ids = {op["data"]["data"]["kitsuId"] for op in folder_ops}
+    assert {"episode", "concept", "edit", "asset"} <= kitsu_ids
+    assert {"episode-id-1", "sequence-id-1", "shot-id-1"} <= kitsu_ids
+
+    # persons and the project entity go through the /push endpoint
     api_patch.assert_called_once()
-    args = api_patch.call_args.args
-    kwargs = api_patch.call_args.kwargs
+    assert api_patch.call_args.args[0] == "/addons/kitsu/9.9.9/push"
+    assert api_patch.call_args.kwargs["project_name"] == "AYON_Project"
+    pushed = api_patch.call_args.kwargs["entities"]
+    assert len(pushed) == 4
+    assert any(entity["type"] == "Project" for entity in pushed)
 
-    assert args[0] == "/addons/kitsu/9.9.9/push"
-    assert kwargs["project_name"] == "AYON_Project"
-    assert len(kwargs["entities"]) == 19
-
-    # Assert asset reparenting respects the sync setting.
+    # Asset reparenting respects the sync setting.
     if should_reparent:
         reparent_mock.assert_called_once()
         assert reparent_mock.call_args.args[0] == "AYON_Project"
