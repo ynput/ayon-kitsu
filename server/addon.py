@@ -141,11 +141,12 @@ class KitsuAddon(BaseServerAddon):
     # Helpers
     #
     async def ensure_kitsu(self, mock: bool = False):
-        if self.kitsu is not None:
+        if isinstance(self.kitsu, KitsuMock):
             return
 
         if mock is True:
-            self.kitsu = KitsuMock()
+            if self.kitsu is None:
+                self.kitsu = KitsuMock()
             return
 
         settings = await self.get_studio_settings()
@@ -160,6 +161,15 @@ class KitsuAddon(BaseServerAddon):
 
         if not actual_password:
             raise InvalidSettingsException("Kitsu password secret is not set")
+
+        client = self.kitsu
+        if (
+            client is not None
+            and client.base_url == settings.server
+            and client.email == actual_email
+            and client.password == actual_password
+        ):
+            return
 
         self.kitsu = Kitsu(settings.server, actual_email, actual_password)
 
